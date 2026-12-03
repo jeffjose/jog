@@ -28,6 +28,7 @@ jog -r PHOTOS/         # and its subfolders
 jog clip.mp4           # videos play through libmpv
 jog https://…          # a picture, a video, or a page with one (yt-dlp)
 jog skyfall:.          # this folder, on skyfall, over ssh
+jog --thumb 446x251 clip.mp4 > t.png   # a thumbnail as a PNG, no window (jot uses it)
 ```
 
 ## Over ssh

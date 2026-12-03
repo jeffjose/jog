@@ -33,6 +33,7 @@ mod seen;
 mod story;
 mod trailer;
 mod transcode;
+mod thumb;
 mod triage;
 mod ultrahdr;
 mod ui;
@@ -71,6 +72,12 @@ fn main() -> ExitCode {
     // the files here: that, and nothing else.
     if std::env::args_os().nth(1).is_some_and(|arg| arg == serve::SERVE_ARG) {
         return serve::serve_main();
+    }
+    // Asked by another program for a thumbnail (jot's card for a path):
+    // that, and nothing else.
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == thumb::THUMB_ARG) {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        return thumb::thumb_main(&args);
     }
     // Left by a jog that quit, to unmount a host once it has gone unused.
     if std::env::args_os().nth(1).is_some_and(|arg| arg == remote::LINGER_ARG) {
