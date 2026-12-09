@@ -42,24 +42,7 @@ impl Frame {
     pub fn transformed(&self, t: Transform) -> Frame {
         let (w, h) = (self.width as usize, self.height as usize);
         let (ow, oh) = if t.swaps_axes() { (h, w) } else { (w, h) };
-        // Each row of the result on its own core: a large photo turned
-        // upright is many millions of pixels moved one at a time.
-        let turn = |source: &[u32]| {
-            let mut pixels = vec![0u32; ow * oh];
-            pixels.par_chunks_exact_mut(ow.max(1)).enumerate().for_each(|(y, row)| {
-                for (x, pixel) in row.iter_mut().enumerate() {
-                    let (sx, sy) = match t.turns {
-                        0 => (x, y),
-                        1 => (y, h - 1 - x),
-                        2 => (w - 1 - x, h - 1 - y),
-                        _ => (w - 1 - y, x),
-                    };
-                    let sx = if t.mirrored { w - 1 - sx } else { sx };
-                    *pixel = source[sy * w + sx];
-                }
-            });
-            pixels
-        };
+        let turn = |source: &[u32]| transform_pixels(source, w, h, t);
         let native = if t.swaps_axes() { (self.native.1, self.native.0) } else { self.native };
         let animation = self.animation.as_ref().map(|animation| Animation {
             frames: animation.frames.iter().map(|frame| turn(frame)).collect(),
@@ -67,6 +50,105 @@ impl Frame {
         });
         Frame { width: ow as u32, height: oh as u32, native, pixels: turn(&self.pixels), animation }
     }
+}
+
+/// Applies one of the 8 dihedral transforms to a `w x h` pixel buffer using
+/// specialized contiguous row loops for 0°/180°/flips and L1-cache-tiled
+/// 32x32 transposition for 90°/270° turns, avoiding both column-stride cache
+/// thrashing and zero-fill page-fault overhead.
+fn transform_pixels(source: &[u32], w: usize, h: usize, t: Transform) -> Vec<u32> {
+    let len = w * h;
+    if len == 0 {
+        return Vec::new();
+    }
+    if t.is_identity() {
+        return source.to_vec();
+    }
+    let (ow, oh) = if t.swaps_axes() { (h, w) } else { (w, h) };
+    let mut pixels: Vec<u32> = Vec::with_capacity(len);
+    let spare = &mut pixels.spare_capacity_mut()[..len];
+    let parallel = len >= 65_536;
+
+    match (t.turns, t.mirrored) {
+        // Vertical flip: pure row memcpy.
+        (2, true) => {
+            let work = |(y, row): (usize, &mut [std::mem::MaybeUninit<u32>])| {
+                let src = &source[(h - 1 - y) * w..(h - y) * w];
+                for (d, &s) in row.iter_mut().zip(src) {
+                    d.write(s);
+                }
+            };
+            if parallel {
+                spare.par_chunks_exact_mut(ow).enumerate().for_each(work);
+            } else {
+                spare.chunks_exact_mut(ow).enumerate().for_each(work);
+            }
+        }
+        // Horizontal mirror or 180° rotation: contiguous reversed row copy.
+        (0, true) | (2, false) => {
+            let flip_y = t.turns == 2;
+            let work = |(y, row): (usize, &mut [std::mem::MaybeUninit<u32>])| {
+                let sy = if flip_y { h - 1 - y } else { y };
+                let src = &source[sy * w..(sy + 1) * w];
+                for (d, &s) in row.iter_mut().zip(src.iter().rev()) {
+                    d.write(s);
+                }
+            };
+            if parallel {
+                spare.par_chunks_exact_mut(ow).enumerate().for_each(work);
+            } else {
+                spare.chunks_exact_mut(ow).enumerate().for_each(work);
+            }
+        }
+        // 90° CW / CCW (with or without mirror): 32x32 stack-tiled transpose
+        // so both source reads and destination writes are 100% sequential and
+        // immune to power-of-2 L1 cache set-associativity conflicts.
+        (turns, mirrored) => {
+            const TILE: usize = 32;
+            let rev_x = turns == 1; // sy = h - 1 - x vs x
+            let rev_y = (turns == 1 && mirrored) || (turns == 3 && !mirrored); // sx = w - 1 - y vs y
+            let work = |(strip_idx, strip): (usize, &mut [std::mem::MaybeUninit<u32>])| {
+                let y0 = strip_idx * TILE;
+                let th = (oh - y0).min(TILE);
+                let mut tile = [[0u32; TILE]; TILE];
+                for x0 in (0..ow).step_by(TILE) {
+                    let tw = (ow - x0).min(TILE);
+                    // Read source sequentially along sx (y-axis of output).
+                    for dx in 0..tw {
+                        let x = x0 + dx;
+                        let sy = if rev_x { h - 1 - x } else { x };
+                        let srow = &source[sy * w..(sy + 1) * w];
+                        if !rev_y {
+                            let base = y0;
+                            for dy in 0..th {
+                                tile[dy][dx] = srow[base + dy];
+                            }
+                        } else {
+                            let base = w - 1 - y0;
+                            for dy in 0..th {
+                                tile[dy][dx] = srow[base - dy];
+                            }
+                        }
+                    }
+                    // Write destination sequentially along x.
+                    for dy in 0..th {
+                        let drow = &mut strip[dy * ow + x0..dy * ow + x0 + tw];
+                        for (d, &s) in drow.iter_mut().zip(&tile[dy][..tw]) {
+                            d.write(s);
+                        }
+                    }
+                }
+            };
+            if parallel {
+                spare.par_chunks_mut(ow * TILE).enumerate().for_each(work);
+            } else {
+                spare.chunks_mut(ow * TILE).enumerate().for_each(work);
+            }
+        }
+    }
+    // SAFETY: Every element of `spare` (0..len) was written above.
+    unsafe { pixels.set_len(len) };
+    pixels
 }
 
 /// A rotation in quarter turns plus an optional mirror: the image is mirrored

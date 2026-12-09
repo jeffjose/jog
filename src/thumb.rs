@@ -8,12 +8,10 @@ use std::io::{Cursor, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use image::codecs::png::PngEncoder;
-use image::{ImageEncoder, ExtendedColorType};
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ExtendedColorType, ImageEncoder};
 
-use crate::decode::{self, Spec};
-use crate::frame::Transform;
-use crate::ultrahdr::Hdr;
+use crate::decode;
 
 /// The argument that asks for one.
 pub const THUMB_ARG: &str = "--thumb";
@@ -27,12 +25,11 @@ pub fn parse_size(text: &str) -> Option<(u32, u32)> {
 
 /// The thumbnail of `path` fitting `size`, as PNG bytes.
 pub fn make(path: &Path, size: (u32, u32)) -> Result<Vec<u8>, String> {
-    let spec = Spec { target: Some(size), enlarge: false, transform: Transform::default(), background: 0x000000, thumbnail: true, hdr: Hdr::Sdr };
-    let source = decode::read(path, spec).map_err(|e| e.to_string())?;
-    let frame = decode::finish(&source, spec).map_err(|e| e.to_string())?;
-    let rgb: Vec<u8> = frame.pixels.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
-    let mut bytes = Vec::new();
-    PngEncoder::new(Cursor::new(&mut bytes)).write_image(&rgb, frame.width, frame.height, ExtendedColorType::Rgb8).map_err(|e| e.to_string())?;
+    let rgb = decode::read_thumbnail_rgb(path, size, 0x000000).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::with_capacity(rgb.as_raw().len() / 2);
+    PngEncoder::new_with_quality(Cursor::new(&mut bytes), CompressionType::Fast, FilterType::Sub)
+        .write_image(rgb.as_raw(), rgb.width(), rgb.height(), ExtendedColorType::Rgb8)
+        .map_err(|e| e.to_string())?;
     Ok(bytes)
 }
 

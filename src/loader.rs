@@ -9,7 +9,10 @@ use crate::ultrahdr::Hdr;
 use crate::files;
 use crate::frame::{Frame, Transform};
 
-const MAX_WORKERS: usize = 16;
+/// Cap decode workers at 8: saturates multi-core decoding and keeps ahead of
+/// 40 ms rapid stepping while cutting simultaneous 24MP decode RSS and glibc
+/// malloc arena fragmentation in half compared to 16 concurrent decoders.
+const MAX_WORKERS: usize = 8;
 /// Workers that never take thumbnail jobs, so a burst of thumbnails cannot
 /// delay the image the user is waiting for.
 const RESERVED_WORKERS: usize = 2;
@@ -208,7 +211,6 @@ impl State {
         let work = match (job, fitted, self.source_for(id)) {
             (Job::Thumb(_), Some(frame), _) if !own_still => Work::FromFrame(frame),
             (_, _, Some(source)) if !own_still => Work::FromSource(source),
-            (_, _, Some(source)) => Work::FromSource(source),
             _ => Work::Decode(self.files[id].clone()),
         };
         // Keep the file behind the image on view, unless it is a video,
@@ -230,13 +232,11 @@ impl State {
         match job {
             Job::Fitted(_) => {
                 self.fitted.insert(id, slot);
-                let protected = self.request.wanted.clone();
-                trim(&mut self.fitted, FITTED_BUDGET, &protected);
+                trim(&mut self.fitted, FITTED_BUDGET, &self.request.wanted);
             }
             Job::Thumb(_) => {
                 self.thumbs.insert(id, slot);
-                let protected = self.request.thumbs.clone();
-                trim(&mut self.thumbs, THUMB_BUDGET, &protected);
+                trim(&mut self.thumbs, THUMB_BUDGET, &self.request.thumbs);
             }
             Job::Full(_) if self.request.full == Some(id) => self.full = Some((id, slot)),
             Job::Full(_) => return false,
@@ -249,10 +249,17 @@ impl State {
 /// Slots for `protected` ids stay whatever the budget says.
 fn trim(cache: &mut HashMap<usize, Slot>, budget: usize, protected: &[usize]) {
     let mut total: usize = cache.values().map(Slot::bytes).sum();
+    if total <= budget {
+        return;
+    }
+    let protected_set: Option<HashSet<usize>> = (protected.len() > 16).then(|| protected.iter().copied().collect());
     while total > budget {
         let oldest = cache
             .iter()
-            .filter(|(id, _)| !protected.contains(id))
+            .filter(|(id, _)| match &protected_set {
+                Some(set) => !set.contains(id),
+                None => !protected.contains(id),
+            })
             .min_by_key(|(_, slot)| slot.used)
             .map(|(id, _)| *id);
         let Some(id) = oldest else { return };
@@ -264,6 +271,12 @@ struct Shared {
     background: u32,
     state: Mutex<State>,
     wake: Condvar,
+    /// Notified whenever a fitted frame finishes so startup can wait without
+    /// a 1 ms sleep-polling loop.
+    fitted_ready: Condvar,
+    /// Becomes true as soon as the very first fitted frame finishes so
+    /// background prefetch workers do not contend with the startup critical path.
+    first_done: AtomicBool,
     /// Whether each job is reported on the terminal as it finishes.
     debug: AtomicBool,
     /// The job for the image on view while its scaling is on the pool,
@@ -295,6 +308,8 @@ impl Loader {
             background,
             state,
             wake: Condvar::new(),
+            fitted_ready: Condvar::new(),
+            first_done: AtomicBool::new(false),
             debug: AtomicBool::new(debug),
             urgent: Mutex::new(None),
             calm: Condvar::new(),
@@ -302,17 +317,51 @@ impl Loader {
         let on_loaded = Arc::new(on_loaded);
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_WORKERS);
 
-        for index in 0..workers {
-            let shared = shared.clone();
-            let on_loaded = on_loaded.clone();
+        // Spawn Worker 0 immediately at normal priority so the very first image
+        // decodes without CPU/memory-bandwidth contention. Once it finishes
+        // (or after a short cap), remaining prefetch workers launch at nice +10.
+        let spawn_worker = move |index: usize, shared: Arc<Shared>, on_loaded: Arc<dyn Fn(Job) + Send + Sync>| {
             let thumbs_allowed = index >= RESERVED_WORKERS.min(workers - 1);
             std::thread::Builder::new()
                 .name("jog-decode".into())
                 .spawn(move || {
-                    give_way();
-                    worker(&shared, &*on_loaded, thumbs_allowed)
+                    if index > 0 {
+                        give_way();
+                    }
+                    worker(&shared, &*on_loaded, thumbs_allowed, index == 0)
                 })
                 .expect("failed to spawn decode thread");
+        };
+        spawn_worker(0, shared.clone(), on_loaded.clone());
+        if workers > 1 {
+            let shared = shared.clone();
+            let on_loaded = on_loaded.clone();
+            std::thread::Builder::new()
+                .name("jog-warmup".into())
+                .spawn(move || {
+                    let _ = decode_pool();
+                    // Wait briefly for the first on-screen image to decode
+                    // uncontended before saturating cores with neighbor prefetch.
+                    let deadline = Instant::now() + Duration::from_millis(60);
+                    {
+                        let mut state = shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        while !shared.first_done.load(Ordering::Acquire) {
+                            let left = deadline.saturating_duration_since(Instant::now());
+                            if left.is_zero() {
+                                break;
+                            }
+                            let (next, res) = shared.fitted_ready.wait_timeout(state, left).unwrap_or_else(std::sync::PoisonError::into_inner);
+                            state = next;
+                            if res.timed_out() {
+                                break;
+                            }
+                        }
+                    }
+                    for index in 1..workers {
+                        spawn_worker(index, shared.clone(), on_loaded.clone());
+                    }
+                })
+                .expect("failed to spawn warmup thread");
         }
         Self { shared, workers }
     }
@@ -397,6 +446,28 @@ impl Loader {
         (slot.frame.is_err() || slot.transform == state.transform(id)).then(|| slot.frame.clone())
     }
 
+    /// Waits up to `timeout` for `id`'s fitted frame to become available,
+    /// waking immediately when the worker stores it instead of polling.
+    pub fn wait_fitted(&self, id: usize, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            let ready = state.fitted.get(&id).is_some_and(|slot| slot.frame.is_err() || slot.transform == state.transform(id));
+            if ready {
+                return;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            let (next, result) = self.shared.fitted_ready.wait_timeout(state, left).unwrap_or_else(std::sync::PoisonError::into_inner);
+            state = next;
+            if result.timed_out() {
+                return;
+            }
+        }
+    }
+
     pub fn full(&self, id: usize) -> Option<Arc<Frame>> {
         let state = self.shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (full_id, slot) = state.full.as_ref()?;
@@ -408,6 +479,17 @@ impl Loader {
         let state = self.shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let slot = state.thumbs.get(&id)?;
         slot.frame.as_ref().ok().filter(|_| slot.transform == state.transform(id)).cloned()
+    }
+
+    /// Fetches thumbnails for many ids under a single lock acquisition (used
+    /// when painting a full grid page).
+    pub fn thumbs_batch(&self, ids: impl Iterator<Item = usize>) -> Vec<Option<Arc<Frame>>> {
+        let state = self.shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        ids.map(|id| {
+            let slot = state.thumbs.get(&id)?;
+            slot.frame.as_ref().ok().filter(|_| slot.transform == state.transform(id)).cloned()
+        })
+        .collect()
     }
 
     /// What the file's first bytes said it was when its frame was made,
@@ -465,7 +547,7 @@ fn give_way() {
     unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) };
 }
 
-fn worker(shared: &Shared, on_loaded: &(dyn Fn(Job) + Send + Sync), thumbs_allowed: bool) {
+fn worker(shared: &Shared, on_loaded: &(dyn Fn(Job) + Send + Sync), thumbs_allowed: bool, mut first_priority: bool) {
     let mut state = shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     loop {
         let Some(job) = state.next_job(thumbs_allowed) else {
@@ -518,9 +600,15 @@ fn worker(shared: &Shared, on_loaded: &(dyn Fn(Job) + Send + Sync), thumbs_allow
         if state.store(job, slot) {
             on_loaded(job);
         }
-        // Thumbnails may have been waiting for this frame.
+        // Thumbnails may have been waiting for this frame; startup may be too.
         if matches!(job, Job::Fitted(_)) {
+            shared.first_done.store(true, Ordering::Release);
+            shared.fitted_ready.notify_all();
             shared.wake.notify_all();
+            if first_priority {
+                first_priority = false;
+                give_way();
+            }
         }
     }
 }
@@ -545,13 +633,21 @@ fn perform(shared: &Shared, job: (Job, bool), work: Work, spec: Spec, keep: bool
             };
             let read = started.elapsed();
             let sniffed = (source.format, source.ultra_hdr);
-            let frame = on_pool(shared, job, || decode::finish(&source, spec));
+            // Small thumbnail finishes (e.g. 1/8 IDCT-scaled JPEGs) are faster
+            // directly on the worker thread without contending on `decode_pool`.
+            let (sw, sh) = source.image.dimensions();
+            let small_thumb = matches!(job.0, Job::Thumb(_)) && (sw as usize * sh as usize) <= 1_000_000;
+            let frame = if small_thumb {
+                decode::finish(&source, spec)
+            } else {
+                on_pool(shared, job, || decode::finish(&source, spec))
+            };
             // The file is kept when the frame is not its pixels as they
             // are, and so zooming in would want them. An animation is
             // never wanted at full resolution, and would take much more
             // room than a still.
             let scaled = frame.as_ref().is_ok_and(|frame| !frame.is_native());
-            let worth_keeping = keep && scaled && source.animation.is_none();
+            let worth_keeping = keep && scaled && source.animation.is_none() && source.is_native();
             (frame, worth_keeping.then(|| Arc::new(source)), read, sniffed)
         }
         Work::FromSource(source) => {
@@ -559,8 +655,31 @@ fn perform(shared: &Shared, job: (Job, bool), work: Work, spec: Spec, keep: bool
             (on_pool(shared, job, || decode::finish(&source, spec)), None, Duration::ZERO, sniffed)
         }
         Work::FromFrame(frame) => {
-            (on_pool(shared, job, || decode::shrink(&frame, spec.target.unwrap_or_default())), None, Duration::ZERO, (None, false))
+            let small = frame.pixels.len() <= 1_000_000;
+            let out = if small {
+                decode::shrink(&frame, spec.target.unwrap_or_default())
+            } else {
+                on_pool(shared, job, || decode::shrink(&frame, spec.target.unwrap_or_default()))
+            };
+            (out, None, Duration::ZERO, (None, false))
         }
+    }
+}
+
+/// Releases the `urgent` slot even if the scaling closure unwinds.
+struct UrgentGuard<'a> {
+    shared: &'a Shared,
+    job: Job,
+}
+
+impl Drop for UrgentGuard<'_> {
+    fn drop(&mut self) {
+        let mut first = self.shared.urgent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *first == Some(self.job) {
+            *first = None;
+        }
+        drop(first);
+        self.shared.calm.notify_all();
     }
 }
 
@@ -578,15 +697,6 @@ fn on_pool<R: Send>(shared: &Shared, (job, urgent): (Job, bool), work: impl FnOn
         }
     }
     drop(first);
-    let result = decode_pool().install(work);
-    if urgent {
-        let mut first = shared.urgent.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Another may have taken over as the one on view meanwhile.
-        if *first == Some(job) {
-            *first = None;
-        }
-        drop(first);
-        shared.calm.notify_all();
-    }
-    result
+    let _guard = urgent.then_some(UrgentGuard { shared, job });
+    decode_pool().install(work)
 }

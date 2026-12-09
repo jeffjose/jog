@@ -83,6 +83,21 @@ impl Measured {
         }
         let (wave_on, parade_on, vector_on) = (wanted[WAVEFORM], wanted[PARADE], wanted[VECTOR]);
         let [red_levels, green_levels, blue_levels] = &mut self.levels;
+        let row_samples = w.div_ceil(step) as u32;
+        if !wave_on && !parade_on && !vector_on {
+            // Fast branchless histogram-only path.
+            for row in (0..h).step_by(step) {
+                let line = &pixels[(y + row) * stride + x..][..w];
+                for column in (0..w).step_by(step) {
+                    let pixel = line[column];
+                    red_levels[(pixel >> 16 & 0xFF) as usize] += 1;
+                    green_levels[(pixel >> 8 & 0xFF) as usize] += 1;
+                    blue_levels[(pixel & 0xFF) as usize] += 1;
+                }
+                self.samples += row_samples;
+            }
+            return;
+        }
         for row in (0..h).step_by(step) {
             let line = &pixels[(y + row) * stride + x..][..w];
             for column in (0..w).step_by(step) {
@@ -111,7 +126,7 @@ impl Measured {
                     self.vector[down * SIDE + across] += 1;
                 }
             }
-            self.samples += w.div_ceil(step) as u32;
+            self.samples += row_samples;
         }
     }
 
@@ -304,8 +319,7 @@ fn hue(blue: i32, red: i32, lit: u32) -> u32 {
 /// Which way the colors of the picture lean, and how far: gray at the
 /// middle, the stronger the color the further out, the hue by the way.
 pub fn vector(place: &mut Place, measured: &Measured) {
-    place.ground(false);
-    // No quarter lines here: the ground is drawn plain over them.
+    // Plain ground with no quarter lines.
     for y in 0..place.h {
         place.row(y).fill(GROUND);
     }

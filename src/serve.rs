@@ -427,15 +427,27 @@ fn unjpeg(bytes: &[u8], width: u32, height: u32) -> Option<Vec<u32>> {
     if image.dimensions() != (width, height) {
         return None;
     }
-    Some(image.pixels().map(|p| (u32::from(p[0]) << 16) | (u32::from(p[1]) << 8) | u32::from(p[2])).collect())
+    Some(crate::decode::to_pixels(&image))
 }
 
 /// A picture as a JPEG: a thumbnail's color at half resolution, as most
 /// JPEGs have it; the picture on screen's at full.
+/// On little-endian CPUs, `0RGB` (`u32`) has exact `[B, G, R, 0]` byte layout,
+/// which mozjpeg encodes directly via `JCS_EXT_BGRX` with zero conversion copy.
 fn jpeg(pixels: &[u32], width: u32, height: u32, thumbnail: bool) -> Result<Vec<u8>, String> {
-    let rgb: Vec<u8> = pixels.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
     let encode = || -> std::io::Result<Vec<u8>> {
-        let mut compress = mozjpeg::Compress::new(mozjpeg::ColorSpace::JCS_RGB);
+        #[cfg(target_endian = "little")]
+        let (color_space, raw_owned): (mozjpeg::ColorSpace, Option<Vec<u8>>) = (mozjpeg::ColorSpace::JCS_EXT_BGRX, None);
+        #[cfg(not(target_endian = "little"))]
+        let (color_space, raw_owned) = (
+            mozjpeg::ColorSpace::JCS_RGB,
+            Some(pixels.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect::<Vec<u8>>()),
+        );
+        let raw: &[u8] = match &raw_owned {
+            Some(vec) => vec.as_slice(),
+            None => bytemuck::cast_slice(pixels),
+        };
+        let mut compress = mozjpeg::Compress::new(color_space);
         // libjpeg-turbo's way, not mozjpeg's: its trellis search makes a
         // file a tenth smaller in five times as long, and the link is
         // quicker than that.
@@ -445,7 +457,7 @@ fn jpeg(pixels: &[u32], width: u32, height: u32, thumbnail: bool) -> Result<Vec<
         let chroma = if thumbnail { (2, 2) } else { (1, 1) };
         compress.set_chroma_sampling_pixel_sizes(chroma, chroma);
         let mut started = compress.start_compress(Vec::new())?;
-        started.write_scanlines(&rgb)?;
+        started.write_scanlines(raw)?;
         started.finish()
     };
     // mozjpeg reports a broken encode by unwinding.

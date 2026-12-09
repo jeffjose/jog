@@ -123,7 +123,9 @@ pub fn draw(pixels: &mut [u32], width: usize, clip: [i32; 4], (x, y): (f32, f32)
     let extra = if heavy { (size / 14.0).max(1.0) as i32 } else { 0 };
     let slant = if slanted { 0.2 } else { 0.0 };
     let mut pen = x;
-    let mut put = |px: i32, py: i32, color: u32, cover: u32| {
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn put_pixel(pixels: &mut [u32], alpha: &mut Option<&mut [u8]>, width: usize, clip: [i32; 4], px: i32, py: i32, color: u32, cover: u32, opacity: u32) {
         if px < clip[0] || py < clip[1] || px >= clip[2] || py >= clip[3] || cover == 0 {
             return;
         }
@@ -133,7 +135,7 @@ pub fn draw(pixels: &mut [u32], width: usize, clip: [i32; 4], (x, y): (f32, f32)
         if let Some(alpha) = alpha.as_deref_mut() {
             alpha[at] = alpha[at].max(amount.min(255) as u8);
         }
-    };
+    }
     for c in words.chars().filter(|c| *c != '\u{fe0f}' && *c != '\u{200d}') {
         if is_emoji(font, c) {
             let side = emoji_side(size);
@@ -144,7 +146,7 @@ pub fn draw(pixels: &mut [u32], width: usize, clip: [i32; 4], (x, y): (f32, f32)
                     for column in 0..*w {
                         let p = source[(row * w + column) as usize];
                         let a = p >> 24;
-                        put(pen.round() as i32 + column, top + row, p & 0xFFFFFF, a + (a >> 7));
+                        put_pixel(pixels, &mut alpha, width, clip, pen.round() as i32 + column, top + row, p & 0xFFFFFF, a + (a >> 7), opacity);
                     }
                 }
             }
@@ -155,14 +157,56 @@ pub fn draw(pixels: &mut [u32], width: usize, clip: [i32; 4], (x, y): (f32, f32)
         let (metrics, coverage) = &*glyph;
         let left = pen.round() as i32 + metrics.xmin;
         let top = baseline.round() as i32 - metrics.ymin - metrics.height as i32;
-        for (row, line) in coverage.chunks_exact(metrics.width.max(1)).enumerate() {
-            let py = top + row as i32;
-            // Slanted: each row moved over by how far above the line it is.
-            let lean = ((baseline - py as f32) * slant).round() as i32;
-            for (column, &amount) in line.iter().enumerate() {
-                if amount > 0 {
-                    for again in 0..=extra {
-                        put(left + column as i32 + lean + again, py, color, u32::from(amount) + u32::from(amount >> 7));
+        if extra == 0 && !slanted && metrics.width > 0 && metrics.height > 0 {
+            let x0 = left.max(clip[0]);
+            let y0 = top.max(clip[1]);
+            let x1 = (left + metrics.width as i32).min(clip[2]);
+            let y1 = (top + metrics.height as i32).min(clip[3]);
+            if x0 < x1 && y0 < y1 {
+                let sx0 = (x0 - left) as usize;
+                let sy0 = (y0 - top) as usize;
+                let span = (x1 - x0) as usize;
+                let gw = metrics.width;
+                for r in 0..(y1 - y0) as usize {
+                    let dst_at = (y0 as usize + r) * width + x0 as usize;
+                    let cov_at = (sy0 + r) * gw + sx0;
+                    let cov_row = &coverage[cov_at..cov_at + span];
+                    let dst_row = &mut pixels[dst_at..dst_at + span];
+                    if let Some(a_buf) = alpha.as_deref_mut() {
+                        let a_row = &mut a_buf[dst_at..dst_at + span];
+                        for ((pixel, a), &cov) in dst_row.iter_mut().zip(a_row.iter_mut()).zip(cov_row) {
+                            if cov > 0 {
+                                let cover = u32::from(cov) + u32::from(cov >> 7);
+                                let amount = (cover * opacity) >> 8;
+                                *pixel = mix(*pixel, color, amount);
+                                *a = (*a).max(amount.min(255) as u8);
+                            }
+                        }
+                    } else {
+                        for (pixel, &cov) in dst_row.iter_mut().zip(cov_row) {
+                            if cov > 0 {
+                                let cover = u32::from(cov) + u32::from(cov >> 7);
+                                let amount = (cover * opacity) >> 8;
+                                *pixel = mix(*pixel, color, amount);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for (row, line) in coverage.chunks_exact(metrics.width.max(1)).enumerate() {
+                let py = top + row as i32;
+                if py < clip[1] || py >= clip[3] {
+                    continue;
+                }
+                // Slanted: each row moved over by how far above the line it is.
+                let lean = ((baseline - py as f32) * slant).round() as i32;
+                for (column, &amount) in line.iter().enumerate() {
+                    if amount > 0 {
+                        let cover = u32::from(amount) + u32::from(amount >> 7);
+                        for again in 0..=extra {
+                            put_pixel(pixels, &mut alpha, width, clip, left + column as i32 + lean + again, py, color, cover, opacity);
+                        }
                     }
                 }
             }

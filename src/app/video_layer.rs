@@ -195,11 +195,54 @@ impl Opacity<'_> {
     }
 
     /// Whether nothing was drawn in the `len` pixels from `at`: black as
-    /// it was, and white too, or nothing opaque.
+    /// it was, and white too, or nothing opaque. Uses word-wide scans so
+    /// untouched rows skip 8 bytes / 2 pixels per step.
     fn untouched(self, black: &[u32], at: usize, len: usize) -> bool {
         match self {
-            Opacity::White(white) => black.iter().all(|pixel| *pixel == 0) && white[at..at + len].iter().all(|pixel| *pixel == 0xFFFFFF),
-            Opacity::Kept(alpha) => alpha[at..at + len].iter().all(|a| *a == 0),
+            Opacity::White(white) => {
+                black.iter().all(|&pixel| pixel == 0)
+                    && white[at..at + len].iter().all(|&pixel| pixel == 0xFFFFFF)
+            }
+            Opacity::Kept(alpha) => {
+                let slice = &alpha[at..at + len];
+                let chunks = slice.chunks_exact(8);
+                let rem = chunks.remainder();
+                chunks.into_iter().all(|c| u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) == 0)
+                    && rem.iter().all(|&a| a == 0)
+            }
+        }
+    }
+
+    /// Finds the first and exclusive-last non-transparent column in `0..w`, or `None`.
+    fn span(self, black: &[u32], at: usize, w: usize) -> Option<(usize, usize)> {
+        match self {
+            Opacity::Kept(alpha) => {
+                let slice = &alpha[at..at + w];
+                let first_chunk = slice.chunks_exact(8).position(|c| u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) != 0);
+                let first = match first_chunk {
+                    Some(c) => c * 8 + slice[c * 8..c * 8 + 8].iter().position(|&a| a != 0)?,
+                    None => {
+                        let tail = w & !7;
+                        tail + slice[tail..].iter().position(|&a| a != 0)?
+                    }
+                };
+                let tail = w & !7;
+                let last = if let Some(off) = slice[tail..].iter().rposition(|&a| a != 0) {
+                    tail + off
+                } else {
+                    let last_chunk = slice[..tail].chunks_exact(8).rposition(|c| u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) != 0)?;
+                    last_chunk * 8 + slice[last_chunk * 8..last_chunk * 8 + 8].iter().rposition(|&a| a != 0)?
+                };
+                Some((first, last + 1))
+            }
+            Opacity::White(_) => {
+                if self.untouched(black, at, w) {
+                    return None;
+                }
+                let first = (0..w).find(|&x| self.at(black[x], at + x) > 0)?;
+                let last = (first..w).rev().find(|&x| self.at(black[x], at + x) > 0).unwrap_or(first);
+                Some((first, last + 1))
+            }
         }
     }
 }
@@ -224,12 +267,7 @@ fn picture_of(black: &[u32], opacity: Opacity, width: usize, [left, top, w, h]: 
     let span_of = |&y: &usize| {
         let at = row_at(y);
         let row = &black[at..at + w];
-        if opacity.untouched(row, at, w) {
-            return None;
-        }
-        let first = (0..w).find(|x| opacity.at(row[*x], at + x) > 0)?;
-        let last = (first..w).rev().find(|x| opacity.at(row[*x], at + x) > 0).unwrap_or(first);
-        Some((first, last + 1))
+        opacity.span(row, at, w)
     };
     let found: Vec<Option<(usize, usize)>> = match looked.len() * w < SHARED_FROM {
         true => looked.iter().map(span_of).collect(),
@@ -256,14 +294,34 @@ fn picture_of(black: &[u32], opacity: Opacity, width: usize, [left, top, w, h]: 
                 return;
             }
             let from = row_at(y) + *x0 as usize;
-            for (x, pixel) in out.iter_mut().enumerate() {
-                let b = black[from + x];
-                let a = opacity.at(b, from + x);
-                // The color over black is the color times its opacity
-                // already; never more than the opacity, which rounding
-                // could make it.
-                let channel = |shift: u32| (b >> shift & 255).min(a);
-                *pixel = a << 24 | channel(16) << 16 | channel(8) << 8 | channel(0);
+            let brow = &black[from..from + out.len()];
+            match opacity {
+                Opacity::Kept(alpha) => {
+                    let arow = &alpha[from..from + out.len()];
+                    for ((pixel, &b), &a_u8) in out.iter_mut().zip(brow).zip(arow) {
+                        if a_u8 == 0 {
+                            continue;
+                        }
+                        let a = u32::from(a_u8);
+                        let r = (b >> 16 & 255).min(a);
+                        let g = (b >> 8 & 255).min(a);
+                        let bl = (b & 255).min(a);
+                        *pixel = a << 24 | r << 16 | g << 8 | bl;
+                    }
+                }
+                Opacity::White(white) => {
+                    let wrow = &white[from..from + out.len()];
+                    for ((pixel, &b), &w_px) in out.iter_mut().zip(brow).zip(wrow) {
+                        let a = 255 - ((w_px >> 8 & 255).saturating_sub(b >> 8 & 255)).min(255);
+                        if a == 0 {
+                            continue;
+                        }
+                        let r = (b >> 16 & 255).min(a);
+                        let g = (b >> 8 & 255).min(a);
+                        let bl = (b & 255).min(a);
+                        *pixel = a << 24 | r << 16 | g << 8 | bl;
+                    }
+                }
             }
         };
         match band.len() < SHARED_FROM {

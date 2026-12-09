@@ -324,7 +324,8 @@ pub fn print(paths: &[PathBuf], asked: &Asked) -> bool {
             return false;
         }
     };
-    let mut cache = Cache::load();
+    let has_videos = paths.iter().any(|path| files::is_video(path));
+    let mut cache = if has_videos { Cache::load() } else { Cache { known: HashMap::new(), changed: false } };
     let found: Vec<Result<Facts, String>> = paths.par_iter().map(|path| facts(path, &cache)).collect();
     let mut read = Vec::new();
     for (path, facts) in paths.iter().zip(found) {
@@ -360,9 +361,12 @@ pub fn print(paths: &[PathBuf], asked: &Asked) -> bool {
             // The heading dim on a terminal, plain where it is read by
             // something else.
             let dim = std::io::stdout().is_terminal();
+            use std::io::Write;
+            let mut out = std::io::BufWriter::new(std::io::stdout().lock());
             for line in table(rows, dim) {
-                println!("{line}");
+                let _ = writeln!(out, "{line}");
             }
+            let _ = out.flush();
         }
     }
     all
@@ -483,8 +487,10 @@ impl Cache {
 }
 
 fn facts(path: &Path, cache: &Cache) -> Result<Facts, String> {
-    if let Some(facts) = cache.get(path).filter(|_| files::is_video(path)) {
-        return Ok(facts);
+    if files::is_video(path) {
+        if let Some(facts) = cache.get(path) {
+            return Ok(facts);
+        }
     }
     // A file on another machine, worked out over there when jog is: only
     // the facts cross the network.
@@ -508,9 +514,9 @@ pub fn facts_json(path: &Path) -> Result<Vec<u8>, String> {
 
 /// A picture: its size and format, and how large the file is.
 fn picture(path: &Path) -> Result<Facts, String> {
-    let found = crate::picmeta::read(path)?;
-    let mut facts = Facts { width: found.size.map(|(w, _)| u64::from(w)), height: found.size.map(|(_, h)| u64::from(h)), format: found.format.clone(), bytes: Some(found.bytes), ..Facts::default() };
-    if found.gain.is_some() {
+    let found = crate::picmeta::read_summary(path)?;
+    let mut facts = Facts { width: found.size.map(|(w, _)| u64::from(w)), height: found.size.map(|(_, h)| u64::from(h)), format: found.format, bytes: Some(found.bytes), ..Facts::default() };
+    if found.ultra_hdr {
         facts.hdr.push("Ultra HDR".to_string());
     }
     Ok(facts)

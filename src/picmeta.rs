@@ -50,9 +50,10 @@ pub fn read(path: &Path) -> Result<Picture, String> {
             }
         }
     }
-    picture.icc = icc_profile(&bytes).map(|profile| (icc_name(&profile).unwrap_or_else(|| "unnamed".into()), profile.len()));
     if let Some(profile) = icc_profile(&bytes) {
+        let name = icc_name(&profile).unwrap_or_else(|| "unnamed".into());
         let _ = crate::colorinfo::read_icc(&profile, &mut picture.color);
+        picture.icc = Some((name, profile.len()));
     }
     if bytes.starts_with(b"\x89PNG") {
         crate::colorinfo::read_png(&bytes, &mut picture.color);
@@ -61,6 +62,101 @@ pub fn read(path: &Path) -> Result<Picture, String> {
     picture.xmp = xmp(&bytes);
     picture.gain = crate::ultrahdr::find(&bytes).map(|(range, meta)| (meta, range.len()));
     Ok(picture)
+}
+
+/// Lightweight summary for `--info`: reads only file metadata and header
+/// bytes instead of loading entire multi-megabyte files or parsing EXIF/ICC/XMP.
+pub struct Summary {
+    pub format: Option<String>,
+    pub size: Option<(u32, u32)>,
+    pub bytes: u64,
+    pub ultra_hdr: bool,
+}
+
+pub fn read_summary(path: &Path) -> Result<Summary, String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    let bytes = file.metadata().map_err(|error| error.to_string())?.len();
+    // 4 KiB holds the headers of nearly every JPEG/PNG/WebP; only read more
+    // when dimensions or JPEG header segments extend past it.
+    let mut head = vec![0u8; (bytes as usize).min(4 << 10)];
+    let mut read = 0;
+    while read < head.len() {
+        match file.read(&mut head[read..]) {
+            Ok(0) => break,
+            Ok(n) => read += n,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    head.truncate(read);
+
+    let reader = image::ImageReader::new(std::io::Cursor::new(&head)).with_guessed_format().ok();
+    let mut format = reader.as_ref().and_then(|reader| reader.format()).map(|format| format!("{format:?}").to_uppercase());
+    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jxl")) {
+        format = Some("JPEG XL".into());
+    }
+    let size = reader
+        .and_then(|reader| reader.into_dimensions().ok())
+        .or_else(|| image::ImageReader::open(path).ok().and_then(|r| r.with_guessed_format().ok()).and_then(|r| r.into_dimensions().ok()));
+
+    // Check for Ultra HDR only on JPEGs; read past 64 KiB only when the JPEG
+    // header segments (before SOS 0xFFDA) did not finish inside `head`.
+    let ultra_hdr = if head.starts_with(b"\xFF\xD8") {
+        let maybe_hdr = crate::ultrahdr::is_ultra_hdr(&head) || (bytes > head.len() as u64 && !jpeg_past_headers(&head) && {
+            let mut extra = vec![0u8; (bytes as usize).min(256 << 10) - head.len()];
+            let mut more = 0;
+            while more < extra.len() {
+                match file.read(&mut extra[more..]) {
+                    Ok(0) => break,
+                    Ok(n) => more += n,
+                    Err(_) => break,
+                }
+            }
+            head.extend_from_slice(&extra[..more]);
+            crate::ultrahdr::is_ultra_hdr(&head)
+        });
+        if maybe_hdr {
+            if head.len() as u64 == bytes {
+                crate::ultrahdr::find(&head).is_some()
+            } else {
+                std::fs::read(path).ok().is_some_and(|all| crate::ultrahdr::find(&all).is_some())
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    Ok(Summary { format, size, bytes, ultra_hdr })
+}
+
+/// Returns true if JPEG header segments already reached SOS (0xFFDA) or EOI
+/// within `head`, so no further header/XMP segments exist before the image.
+fn jpeg_past_headers(head: &[u8]) -> bool {
+    let mut at = 2;
+    while at + 2 <= head.len() && head[at] == 0xFF {
+        let marker = head[at + 1];
+        if marker == 0xFF {
+            at += 1;
+            continue;
+        }
+        if marker == 0xDA || marker == 0xD9 {
+            return true;
+        }
+        if matches!(marker, 0xD0..=0xD8 | 0x01) {
+            at += 2;
+            continue;
+        }
+        if at + 4 > head.len() {
+            return false;
+        }
+        let len = usize::from(u16::from_be_bytes([head[at + 2], head[at + 3]]));
+        if len < 2 {
+            return true;
+        }
+        at += 2 + len;
+    }
+    false
 }
 
 /// The ICC profile in a JPEG's APP2 segments, or a WebP's ICCP chunk.

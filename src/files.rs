@@ -4,38 +4,64 @@ use std::path::{Path, PathBuf};
 use crate::rng::Rng;
 
 /// Formats the built-in decoders read.
+#[cfg(test)]
 const RASTER_EXTS: &[&str] = &[
     "jpg", "jpeg", "jpe", "jfif", "png", "webp", "gif", "bmp", "tif", "tiff", "tga", "ico", "qoi",
     "hdr", "exr", "dds", "ff", "pnm", "pbm", "pgm", "ppm", "pam",
 ];
 
-/// Formats left to ffmpeg, which decodes them when it was built with the
-/// right libraries.
-const FFMPEG_EXTS: &[&str] = &["svg", "svgz", "psd"];
+/// Fast single-pass classification of a file extension.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExtKind {
+    Raster,
+    Ffmpeg,
+    Jxl,
+    Heif,
+    Raw,
+    Video,
+    Other,
+}
 
-/// JPEG XL, decoded by jxl-oxide, in Rust and with no library to install.
-const JXL_EXTS: &[&str] = &["jxl"];
+fn classify_ext(ext: &str) -> ExtKind {
+    // Fast stack-allocated ASCII lowercasing for extensions up to 8 bytes.
+    let bytes = ext.as_bytes();
+    if bytes.is_empty() || bytes.len() > 8 {
+        return ExtKind::Other;
+    }
+    let mut lower = [0u8; 8];
+    for (dst, &b) in lower.iter_mut().zip(bytes) {
+        *dst = b.to_ascii_lowercase();
+    }
+    match &lower[..bytes.len()] {
+        b"jpg" | b"jpeg" | b"jpe" | b"jfif" | b"png" | b"webp" | b"gif" | b"bmp" | b"tif" | b"tiff"
+        | b"tga" | b"ico" | b"qoi" | b"hdr" | b"exr" | b"dds" | b"ff" | b"pnm" | b"pbm" | b"pgm"
+        | b"ppm" | b"pam" => ExtKind::Raster,
+        b"svg" | b"svgz" | b"psd" => ExtKind::Ffmpeg,
+        b"jxl" => ExtKind::Jxl,
+        b"heic" | b"heif" | b"hif" | b"avif" => ExtKind::Heif,
+        b"cr2" | b"cr3" | b"crw" | b"nef" | b"nrw" | b"arw" | b"srf" | b"sr2" | b"dng" | b"raf"
+        | b"orf" | b"rw2" | b"pef" | b"srw" | b"3fr" | b"erf" | b"kdc" | b"mrw" | b"iiq" | b"rwl"
+        | b"x3f" => ExtKind::Raw,
+        b"mp4" | b"mkv" | b"webm" | b"mov" | b"avi" | b"m4v" | b"mpg" | b"mpeg" | b"wmv" | b"flv"
+        | b"m2ts" | b"mts" | b"m2t" | b"ts" | b"3gp" | b"3g2" | b"ogv" | b"ogm" | b"vob" | b"asf"
+        | b"f4v" | b"rm" | b"rmvb" | b"divx" | b"mxf" | b"y4m" => ExtKind::Video,
+        _ => ExtKind::Other,
+    }
+}
 
-/// HEIC and AVIF: libheif's where it is installed, and ffmpeg's otherwise.
-const HEIF_EXTS: &[&str] = &["heic", "heif", "hif", "avif"];
+fn kind_of(path: &Path) -> ExtKind {
+    extension(path).map_or(ExtKind::Other, classify_ext)
+}
 
-const RAW_EXTS: &[&str] = &[
-    "cr2", "cr3", "crw", "nef", "nrw", "arw", "srf", "sr2", "dng", "raf", "orf", "rw2", "pef",
-    "srw", "3fr", "erf", "kdc", "mrw", "iiq", "rwl", "x3f",
-];
-
-const VIDEO_EXTS: &[&str] = &[
-    "mp4", "mkv", "webm", "mov", "avi", "m4v", "mpg", "mpeg", "wmv", "flv", "m2ts", "mts", "m2t",
-    "ts", "3gp", "3g2", "ogv", "ogm", "vob", "asf", "f4v", "rm", "rmvb", "divx", "mxf", "y4m",
-];
-
+#[cfg(test)]
 fn has_ext(path: &Path, exts: &[&str]) -> bool {
     extension(path).is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
 /// Whether a path given is a web address: `http://` or `https://`.
 pub fn is_url(path: &Path) -> bool {
-    path.to_str().is_some_and(|text| text.starts_with("http://") || text.starts_with("https://"))
+    let bytes = path.as_os_str().as_encoded_bytes();
+    bytes.starts_with(b"http://") || bytes.starts_with(b"https://")
 }
 
 /// A file's extension; for a web address, of the last part of its path,
@@ -48,13 +74,6 @@ fn extension(path: &Path) -> Option<&str> {
     let text = text.split(['?', '#']).next()?;
     let (_, last) = text.rsplit_once('/')?;
     last.rsplit_once('.').map(|(_, ext)| ext).filter(|ext| !ext.is_empty())
-}
-
-/// A web address with no picture's or video's extension: a page, such as
-/// a YouTube or Reddit one, which the player's yt-dlp hook finds the
-/// video of.
-fn is_page(path: &Path) -> bool {
-    is_url(path) && !(has_ext(path, RASTER_EXTS) || has_ext(path, VIDEO_EXTS) || needs_ffmpeg(path) || is_heif(path) || is_jxl(path) || is_raw(path))
 }
 
 /// The bytes of a file, or of what a web address points at, fetched with
@@ -75,28 +94,34 @@ pub fn read(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 pub fn is_raw(path: &Path) -> bool {
-    has_ext(path, RAW_EXTS)
+    kind_of(path) == ExtKind::Raw
 }
 
 pub fn is_video(path: &Path) -> bool {
-    has_ext(path, VIDEO_EXTS) || is_page(path)
+    let kind = kind_of(path);
+    kind == ExtKind::Video || (kind == ExtKind::Other && is_url(path))
 }
 
 pub fn needs_ffmpeg(path: &Path) -> bool {
-    has_ext(path, FFMPEG_EXTS)
+    kind_of(path) == ExtKind::Ffmpeg
 }
 
 pub fn is_jxl(path: &Path) -> bool {
-    has_ext(path, JXL_EXTS)
+    kind_of(path) == ExtKind::Jxl
 }
 
 /// A JPEG, which may be an Ultra HDR one with a gain map after it.
 pub fn is_jpeg(path: &Path) -> bool {
-    has_ext(path, &["jpg", "jpeg", "jpe", "jfif"])
+    extension(path).is_some_and(|e| {
+        e.eq_ignore_ascii_case("jpg")
+            || e.eq_ignore_ascii_case("jpeg")
+            || e.eq_ignore_ascii_case("jpe")
+            || e.eq_ignore_ascii_case("jfif")
+    })
 }
 
 pub fn is_heif(path: &Path) -> bool {
-    has_ext(path, HEIF_EXTS)
+    kind_of(path) == ExtKind::Heif
 }
 
 /// Only pictures, or only videos: what `--images` and `--videos` ask for.
@@ -116,7 +141,7 @@ fn of_kind(path: &Path, only: Option<Only>) -> bool {
 }
 
 fn is_supported(path: &Path) -> bool {
-    has_ext(path, RASTER_EXTS) || needs_ffmpeg(path) || is_heif(path) || is_jxl(path) || is_raw(path) || is_video(path)
+    kind_of(path) != ExtKind::Other || is_url(path)
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -242,17 +267,16 @@ pub struct Placed {
 /// The order `sort` puts two found files in; ties, and no sort, in the
 /// listing's own order.
 pub fn found_order(sort: Option<Sort>, (a, at): (&Path, &Placed), (b, bt): (&Path, &Placed)) -> Ordering {
-    // Borrowed, not made anew at each of the many comparisons.
-    let by_name = |a: &Path, b: &Path| natural_cmp(&a.file_name().unwrap_or_default().to_string_lossy(), &b.file_name().unwrap_or_default().to_string_lossy());
     let order = match sort {
         None => Ordering::Equal,
         // By the bytes made for it, which is quicker and the same.
         Some(Sort::Name | Sort::Filename | Sort::Dirname) if !at.name.is_empty() && !bt.name.is_empty() => at.name.cmp(&bt.name),
-        Some(Sort::Name) => natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()),
-        Some(Sort::Filename) => by_name(a, b),
+        Some(Sort::Name) => natural_cmp_bytes(a.as_os_str().as_encoded_bytes(), b.as_os_str().as_encoded_bytes()),
+        Some(Sort::Filename) => natural_cmp_bytes(name_bytes(a), name_bytes(b)),
         Some(Sort::Dirname) => {
-            let dirs = (a.parent().unwrap_or(a), b.parent().unwrap_or(b));
-            natural_cmp(&dirs.0.to_string_lossy(), &dirs.1.to_string_lossy()).then_with(|| by_name(a, b))
+            let (pa, pb) = (a.parent().unwrap_or(a), b.parent().unwrap_or(b));
+            natural_cmp_bytes(pa.as_os_str().as_encoded_bytes(), pb.as_os_str().as_encoded_bytes())
+                .then_with(|| natural_cmp_bytes(name_bytes(a), name_bytes(b)))
         }
         Some(Sort::Newest | Sort::Largest) => bt.key.cmp(&at.key),
         Some(Sort::Oldest | Sort::Smallest) => at.key.cmp(&bt.key),
@@ -427,6 +451,45 @@ const SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
 /// The first files of the listing, in order, as soon as there are some;
 /// and the scan, if it is not done yet, to bring in the rest.
 pub fn first_found(args: &[PathBuf], listing: &Listing) -> (Playlist, Option<Scan>) {
+    // Fast path for the common case: a single non-recursive folder (or current
+    // dir) needs no 16-thread pool, channel, or condvar machinery on startup.
+    if !listing.recursive
+        && listing.filelist.is_none()
+        && args.len() <= 1
+        && std::env::var_os("JOG_SCAN_DELAY_MS").is_none()
+    {
+        let here = PathBuf::from(".");
+        let target = args.first().unwrap_or(&here);
+        if target.is_dir() {
+            let sort = listing.sort.filter(|_| !listing.randomize);
+            let (raw_files, _) = read_folder(target, false, sort, listing.only);
+            let mut files: Vec<PathBuf> = match sort {
+                None => raw_files.into_iter().map(|(path, _)| path).collect(),
+                Some(Sort::Newest | Sort::Largest) => {
+                    let mut raw = raw_files;
+                    raw.sort_by(|a, b| b.1.cmp(&a.1));
+                    raw.into_iter().map(|(path, _)| path).collect()
+                }
+                Some(Sort::Oldest | Sort::Smallest) => {
+                    let mut raw = raw_files;
+                    raw.sort_by(|a, b| a.1.cmp(&b.1));
+                    raw.into_iter().map(|(path, _)| path).collect()
+                }
+                Some(Sort::Name | Sort::Filename | Sort::Dirname) => {
+                    // `read_folder` already sorted files in natural filename order
+                    // within this single folder, which matches Name/Filename/Dirname.
+                    raw_files.into_iter().map(|(path, _)| path).collect()
+                }
+            };
+            if listing.randomize {
+                Rng::from_clock().shuffle(&mut files);
+            } else if listing.reverse {
+                files.reverse();
+            }
+            return (Playlist { files, start: 0 }, None);
+        }
+    }
+
     use std::sync::mpsc::RecvTimeoutError;
     let receiver = scan(args, listing);
     let mut known = Vec::new();
@@ -450,9 +513,6 @@ pub fn first_found(args: &[PathBuf], listing: &Listing) -> (Playlist, Option<Sca
         Rng::from_clock().shuffle(&mut known);
     } else {
         let sort = listing.sort;
-        // In the listing's order first, as the folders come in out of it: by
-        // name it is then nearly in order, which the sort makes quick work of.
-        known.sort_by(|a, b| a.placed.rank.cmp(&b.placed.rank));
         known.sort_by(|a, b| found_order(sort, (&a.path, &a.placed), (&b.path, &b.placed)));
         if listing.reverse {
             known.reverse();
@@ -484,8 +544,8 @@ fn read_folder(dir: &Path, recursive: bool, sort: Option<Sort>, only: Option<Onl
             files.push((path, key));
         }
     }
-    files.sort_by(|a, b| natural_cmp(&name_of(&a.0), &name_of(&b.0)));
-    subdirs.sort_by(|a, b| natural_cmp(&name_of(a), &name_of(b)));
+    files.sort_by(|a, b| natural_cmp_bytes(name_bytes(&a.0), name_bytes(&b.0)));
+    subdirs.sort_by(|a, b| natural_cmp_bytes(name_bytes(a), name_bytes(b)));
     (files, subdirs)
 }
 
@@ -512,16 +572,33 @@ fn list_dir(dir: &Path, recursive: bool, only: Option<Only>, files: &mut Vec<Pat
             images.push(path);
         }
     }
-    images.sort_by(|a, b| natural_cmp(&name_of(a), &name_of(b)));
-    subdirs.sort_by(|a, b| natural_cmp(&name_of(a), &name_of(b)));
+    images.sort_by(|a, b| natural_cmp_bytes(name_bytes(a), name_bytes(b)));
+    subdirs.sort_by(|a, b| natural_cmp_bytes(name_bytes(a), name_bytes(b)));
     files.extend(images);
-    for subdir in subdirs {
-        list_dir(&subdir, recursive, only, files);
+    if subdirs.len() >= 2 {
+        // Read sibling subtrees concurrently on rayon, preserving exact listing order.
+        use rayon::prelude::*;
+        let nested: Vec<Vec<PathBuf>> = subdirs
+            .par_iter()
+            .map(|subdir| {
+                let mut part = Vec::new();
+                list_dir(subdir, recursive, only, &mut part);
+                part
+            })
+            .collect();
+        for part in nested {
+            files.extend(part);
+        }
+    } else {
+        for subdir in subdirs {
+            list_dir(&subdir, recursive, only, files);
+        }
     }
 }
 
-fn name_of(path: &Path) -> String {
-    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
+#[inline]
+fn name_bytes(path: &Path) -> &[u8] {
+    path.file_name().unwrap_or_default().as_encoded_bytes()
 }
 
 fn sort_files(files: &mut [PathBuf], sort: Sort) {
@@ -534,14 +611,17 @@ fn sort_files(files: &mut [PathBuf], sort: Sort) {
 /// Puts file ids in order, `files` being the path of each id.
 pub fn sort_ids(ids: &mut [usize], files: &[PathBuf], sort: Sort) {
     let path = |id: &usize| files[*id].as_path();
-    let by_filename = |a: &usize, b: &usize| natural_cmp(&name_of(path(a)), &name_of(path(b)));
     match sort {
-        Sort::Name => ids.sort_by(|a, b| natural_cmp(&path(a).to_string_lossy(), &path(b).to_string_lossy())),
-        Sort::Filename => ids.sort_by(by_filename),
+        Sort::Name | Sort::Filename | Sort::Dirname if ids.len() > 64 => {
+            ids.sort_by_cached_key(|id| name_key(Some(sort), path(id)));
+        }
+        Sort::Name => ids.sort_by(|a, b| natural_cmp_bytes(path(a).as_os_str().as_encoded_bytes(), path(b).as_os_str().as_encoded_bytes())),
+        Sort::Filename => ids.sort_by(|a, b| natural_cmp_bytes(name_bytes(path(a)), name_bytes(path(b)))),
         Sort::Dirname => ids.sort_by(|a, b| {
             let (a_path, b_path) = (path(a), path(b));
-            let dirs = (a_path.parent().unwrap_or(a_path), b_path.parent().unwrap_or(b_path));
-            natural_cmp(&dirs.0.to_string_lossy(), &dirs.1.to_string_lossy()).then_with(|| by_filename(a, b))
+            let (da, db) = (a_path.parent().unwrap_or(a_path), b_path.parent().unwrap_or(b_path));
+            natural_cmp_bytes(da.as_os_str().as_encoded_bytes(), db.as_os_str().as_encoded_bytes())
+                .then_with(|| natural_cmp_bytes(name_bytes(a_path), name_bytes(b_path)))
         }),
         // By when it was last changed, or by how large it is, either way.
         Sort::Newest => ids.sort_by_cached_key(|item| std::cmp::Reverse(std::fs::metadata(path(item)).and_then(|m| m.modified()).ok())),
@@ -552,9 +632,9 @@ pub fn sort_ids(ids: &mut [usize], files: &[PathBuf], sort: Sort) {
 }
 
 /// Case-insensitive ordering that compares digit runs numerically, so
-/// `img2` sorts before `img10`.
-fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
+/// `img2` sorts before `img10`. Zero-allocation byte comparison.
+#[inline]
+fn natural_cmp_bytes(a: &[u8], b: &[u8]) -> Ordering {
     let (mut i, mut j) = (0, 0);
     while i < a.len() && j < b.len() {
         if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
@@ -577,12 +657,17 @@ fn natural_cmp(a: &str, b: &str) -> Ordering {
     (a.len() - i).cmp(&(b.len() - j)).then_with(|| a.cmp(b))
 }
 
+#[cfg(test)]
+fn natural_cmp(a: &str, b: &str) -> Ordering {
+    natural_cmp_bytes(a.as_bytes(), b.as_bytes())
+}
+
 /// Bytes that, compared as they are, put strings in the order `natural_cmp`
 /// does: lower case, and each run of digits its length then its digits, so
 /// that a longer number comes later. Made once, they spare the many
 /// comparisons of a sort working their way through long paths each time.
-fn natural_key(s: &str, out: &mut Vec<u8>) {
-    let s = s.as_bytes();
+fn natural_key_bytes(s: &[u8], out: &mut Vec<u8>) {
+    out.reserve(s.len() * 2 + 4);
     let mut i = 0;
     while i < s.len() {
         if s[i].is_ascii_digit() {
@@ -609,15 +694,20 @@ fn natural_key(s: &str, out: &mut Vec<u8>) {
     out.push(0);
 }
 
+#[cfg(test)]
+fn natural_key(s: &str, out: &mut Vec<u8>) {
+    natural_key_bytes(s.as_bytes(), out);
+}
+
 /// What `sort` puts a file in order by when that is its name or path.
 fn name_key(sort: Option<Sort>, path: &Path) -> Vec<u8> {
     let mut key = Vec::new();
     match sort {
-        Some(Sort::Name) => natural_key(&path.to_string_lossy(), &mut key),
-        Some(Sort::Filename) => natural_key(&path.file_name().unwrap_or_default().to_string_lossy(), &mut key),
+        Some(Sort::Name) => natural_key_bytes(path.as_os_str().as_encoded_bytes(), &mut key),
+        Some(Sort::Filename) => natural_key_bytes(name_bytes(path), &mut key),
         Some(Sort::Dirname) => {
-            natural_key(&path.parent().unwrap_or(path).to_string_lossy(), &mut key);
-            natural_key(&path.file_name().unwrap_or_default().to_string_lossy(), &mut key);
+            natural_key_bytes(path.parent().unwrap_or(path).as_os_str().as_encoded_bytes(), &mut key);
+            natural_key_bytes(name_bytes(path), &mut key);
         }
         _ => {}
     }
@@ -736,12 +826,14 @@ pub fn sniff_file(path: &Path) -> Option<&'static str> {
     sniff(&head[..read])
 }
 
-fn sniff(head: &[u8]) -> Option<&'static str> {
+pub fn sniff(head: &[u8]) -> Option<&'static str> {
     let brand_is = |brands: &[&[u8; 4]]| {
         // The major brand, then the compatible ones, in the ftyp box.
         let size = u32::from_be_bytes(head.get(..4)?.try_into().ok()?) as usize;
-        let listed: Vec<&[u8]> = std::iter::once(head.get(8..12)?).chain(head.get(16..size.min(head.len()))?.chunks(4)).collect();
-        Some(listed.iter().any(|brand| brands.iter().any(|wanted| brand == wanted)))
+        let major = head.get(8..12)?;
+        let compat = head.get(16..size.min(head.len()))?;
+        let mut iter = std::iter::once(major).chain(compat.chunks(4));
+        Some(iter.any(|brand| brands.iter().any(|wanted| brand == *wanted)))
     };
     Some(match head {
         [0xFF, 0xD8, 0xFF, ..] => "JPEG",

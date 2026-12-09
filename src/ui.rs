@@ -29,8 +29,15 @@ pub struct Canvas<'a> {
 }
 
 /// `a` taken `amount`/256 of the way to `to`, as a blend takes a pixel.
+#[inline(always)]
 fn toward(a: u8, to: u8, amount: u32) -> u8 {
     ((u32::from(a) * (256 - amount) + u32::from(to) * amount) >> 8) as u8
+}
+
+/// Scales a pixel's brightness by `amount`/256 (faster special case of `mix(0, b, amount)`).
+#[inline(always)]
+fn scale_color(b: u32, amount: u32) -> u32 {
+    ((((b & 0xFF00FF) * amount) >> 8) & 0xFF00FF) | ((((b & 0x00FF00) * amount) >> 8) & 0x00FF00)
 }
 
 impl<'a> Canvas<'a> {
@@ -225,13 +232,18 @@ impl<'a> Canvas<'a> {
             }
             let at = i64::from(dy) * 256 * sh as i64 / i64::from(h);
             let first = ((at >> 8) as usize).min(sh - 1);
-            let (second, down) = ((first + 1).min(sh - 1), if larger { (at & 255) as u32 } else { 0 });
-            let (upper, lower) = (&frame.pixels[first * sw..(first + 1) * sw], &frame.pixels[second * sw..(second + 1) * sw]);
-            for (pixel, &(left, right, across)) in row[x0 as usize..x1 as usize].iter_mut().zip(&columns) {
-                *pixel = match larger {
-                    true => mix(mix(upper[left], upper[right], across), mix(lower[left], lower[right], across), down),
-                    false => upper[left],
-                };
+            let upper = &frame.pixels[first * sw..(first + 1) * sw];
+            let out = &mut row[x0 as usize..x1 as usize];
+            if larger {
+                let (second, down) = ((first + 1).min(sh - 1), (at & 255) as u32);
+                let lower = &frame.pixels[second * sw..(second + 1) * sw];
+                for (pixel, &(left, right, across)) in out.iter_mut().zip(&columns) {
+                    *pixel = mix(mix(upper[left], upper[right], across), mix(lower[left], lower[right], across), down);
+                }
+            } else {
+                for (pixel, &(left, _, _)) in out.iter_mut().zip(&columns) {
+                    *pixel = upper[left];
+                }
             }
         });
     }
@@ -289,19 +301,27 @@ impl<'a> Canvas<'a> {
             let tile = &TILE[(top as usize + row) % 4];
             std::array::from_fn(|column| ((level + tile[column]) / 16).min(256))
         };
-        let rows = self.pixels[y0 * width..y1.max(y0) * width].par_chunks_exact_mut(width);
-        rows.enumerate().for_each(|(row, pixels)| {
-            let amounts = amounts(row);
-            for (column, pixel) in pixels[x0..x1.max(x0)].iter_mut().enumerate() {
-                *pixel = mix(0, *pixel, amounts[column % 4]);
-            }
-        });
-        // Darkened is black laid over it: that much the more opaque.
+        let y1 = y1.max(y0);
+        let x1 = x1.max(x0);
+        if y0 >= y1 || x0 >= x1 {
+            return;
+        }
+        let rows = self.pixels[y0 * width..y1 * width].par_chunks_exact_mut(width);
         if let Some(alpha) = self.alpha.as_deref_mut() {
-            alpha[y0 * width..y1.max(y0) * width].par_chunks_exact_mut(width).enumerate().for_each(|(row, alpha)| {
+            let arows = alpha[y0 * width..y1 * width].par_chunks_exact_mut(width);
+            rows.zip(arows).enumerate().for_each(|(row, (pixels, alpha_row))| {
                 let amounts = amounts(row);
-                for (column, a) in alpha[x0..x1.max(x0)].iter_mut().enumerate() {
-                    *a = toward(*a, 255, 256 - amounts[column % 4]);
+                for (column, (pixel, a)) in pixels[x0..x1].iter_mut().zip(&mut alpha_row[x0..x1]).enumerate() {
+                    let amt = amounts[column & 3];
+                    *pixel = scale_color(*pixel, amt);
+                    *a = toward(*a, 255, 256 - amt);
+                }
+            });
+        } else {
+            rows.enumerate().for_each(|(row, pixels)| {
+                let amounts = amounts(row);
+                for (column, pixel) in pixels[x0..x1].iter_mut().enumerate() {
+                    *pixel = scale_color(*pixel, amounts[column & 3]);
                 }
             });
         }
@@ -309,10 +329,17 @@ impl<'a> Canvas<'a> {
 
     /// Darkens a rectangle, keeping `keep`/256 of the brightness.
     pub fn shade(&mut self, x: i32, y: i32, w: i32, h: i32, keep: u32) {
-        for pixel in self.rows(x, y, w, h).flatten() {
-            *pixel = mix(0, *pixel, keep);
+        let inv = 256 - keep.min(256);
+        for (row, alpha) in self.rows_and_alpha(x, y, w, h) {
+            for pixel in row.iter_mut() {
+                *pixel = scale_color(*pixel, keep);
+            }
+            if let Some(alpha) = alpha {
+                for a in alpha.iter_mut() {
+                    *a = toward(*a, 255, inv);
+                }
+            }
         }
-        self.alpha_rect(x, y, w, h, 255, 256 - keep.min(256));
     }
 
     /// Blends in a bar with fully rounded ends, `amount`/256 opaque. Only the
@@ -359,15 +386,32 @@ impl<'a> Canvas<'a> {
 
     /// Paints `color` over the corners of a rectangle, outside a curve of
     /// `radius`, so that what was drawn in it has rounded corners. `color`
-    /// is whatever lies behind it.
+    /// is whatever lies behind it. Uses 4-way corner symmetry to cut distance
+    /// math by 4x.
     pub fn round_off(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32) {
         let radius = radius.min(w / 2).min(h / 2);
-        for (corner_x, corner_y) in [(x, y), (x + w - radius, y), (x, y + h - radius), (x + w - radius, y + h - radius)] {
-            for py in corner_y..corner_y + radius {
-                for px in corner_x..corner_x + radius {
-                    let inside = rounded_cover(px, py, x, y, w, h, radius, 0.0);
-                    self.cover(px, py, color, ((1.0 - inside) * 256.0) as u32);
+        if radius <= 0 {
+            return;
+        }
+        let r = f64::from(radius);
+        for dy in 0..radius {
+            let yd = (r - (f64::from(dy) + 0.5)).max(0.0);
+            let yd2 = yd * yd;
+            for dx in 0..radius {
+                let xd = (r - (f64::from(dx) + 0.5)).max(0.0);
+                let outside = (xd * xd + yd2).sqrt() - r;
+                let inside = (0.5 - outside).clamp(0.0, 1.0);
+                let amt = ((1.0 - inside) * 256.0) as u32;
+                if amt == 0 {
+                    // Further right along this corner row is even further inside.
+                    break;
                 }
+                let (lx, rx) = (x + dx, x + w - 1 - dx);
+                let (ty, by) = (y + dy, y + h - 1 - dy);
+                self.cover(lx, ty, color, amt);
+                self.cover(rx, ty, color, amt);
+                self.cover(lx, by, color, amt);
+                self.cover(rx, by, color, amt);
             }
         }
     }
@@ -506,19 +550,30 @@ impl<'a> Canvas<'a> {
             None => (&frame.pixels, frame.width as usize),
         };
         let sh = source.len() / sw.max(1);
-        let columns: Vec<usize> = (0..w).map(|dx| (i64::from(dx) * sw as i64 / i64::from(w)) as usize).collect();
         let (x0, x1) = (x.max(0), (x + w).min(self.width));
         let (y0, y1) = (y.max(0), (y + h).min(self.height));
         if x0 >= x1 || y0 >= y1 {
             return;
         }
         let width = self.width as usize;
+        let exact = sw == w as usize && sh == h as usize;
+        let columns: Vec<usize> = if exact {
+            Vec::new()
+        } else {
+            (0..w).map(|dx| (i64::from(dx) * sw as i64 / i64::from(w)) as usize).collect()
+        };
         let draw_row = |row: usize, out: &mut [u32]| {
             let dy = y0 + row as i32 - y;
-            let sy = (i64::from(dy) * sh as i64 / i64::from(h)) as usize;
+            let sy = if exact { dy as usize } else { (i64::from(dy) * sh as i64 / i64::from(h)) as usize };
             let source = &source[sy * sw..(sy + 1) * sw];
-            for (pixel, &column) in out[x0 as usize..x1 as usize].iter_mut().zip(&columns[(x0 - x) as usize..]) {
-                *pixel = source[column];
+            if exact {
+                let sx0 = (x0 - x) as usize;
+                let len = (x1 - x0) as usize;
+                out[x0 as usize..x1 as usize].copy_from_slice(&source[sx0..sx0 + len]);
+            } else {
+                for (pixel, &column) in out[x0 as usize..x1 as usize].iter_mut().zip(&columns[(x0 - x) as usize..]) {
+                    *pixel = source[column];
+                }
             }
         };
         self.touch(y0, y1);
@@ -600,12 +655,17 @@ impl<'a> Canvas<'a> {
         let draw_row = |py: i32, out: &mut [u32]| {
             for plan in plans.iter().filter(|plan| (plan.y0..plan.y1).contains(&py)) {
                 let (first, second, down) = along(plan.cy + (f64::from(py - plan.y) + 0.5) * plan.ch / f64::from(plan.h), plan.sh, plan.larger);
-                let (upper, lower) = (&plan.pixels[first * plan.sw..(first + 1) * plan.sw], &plan.pixels[second * plan.sw..(second + 1) * plan.sw]);
-                for (pixel, &(left, right, across)) in out[plan.x0..plan.x1].iter_mut().zip(&plan.columns) {
-                    *pixel = match plan.larger {
-                        true => mix(mix(upper[left], upper[right], across), mix(lower[left], lower[right], across), down),
-                        false => upper[left],
-                    };
+                let upper = &plan.pixels[first * plan.sw..(first + 1) * plan.sw];
+                let dst = &mut out[plan.x0..plan.x1];
+                if plan.larger {
+                    let lower = &plan.pixels[second * plan.sw..(second + 1) * plan.sw];
+                    for (pixel, &(left, right, across)) in dst.iter_mut().zip(&plan.columns) {
+                        *pixel = mix(mix(upper[left], upper[right], across), mix(lower[left], lower[right], across), down);
+                    }
+                } else {
+                    for (pixel, &(left, _, _)) in dst.iter_mut().zip(&plan.columns) {
+                        *pixel = upper[left];
+                    }
                 }
             }
         };
@@ -634,10 +694,15 @@ impl<'a> Canvas<'a> {
             x1: usize,
             y0: i32,
             y1: i32,
+            exact: bool,
             columns: Vec<usize>,
         }
         let (width, height) = (self.width, self.height);
-        let shrunk: Vec<Option<Vec<u32>>> = blits.iter().map(|(frame, [_, _, w, h])| shrink(frame, (*w).max(0) as u32, (*h).max(0) as u32)).collect();
+        let shrunk: Vec<Option<Vec<u32>>> = if blits.len() >= 4 {
+            blits.par_iter().map(|(frame, [_, _, w, h])| shrink(frame, (*w).max(0) as u32, (*h).max(0) as u32)).collect()
+        } else {
+            blits.iter().map(|(frame, [_, _, w, h])| shrink(frame, (*w).max(0) as u32, (*h).max(0) as u32)).collect()
+        };
         let blits: Vec<Blit> = blits
             .iter()
             .zip(&shrunk)
@@ -655,8 +720,14 @@ impl<'a> Canvas<'a> {
                 if x0 >= x1 || y0 >= y1 {
                     return None;
                 }
-                let columns = (0..w).map(|dx| (i64::from(dx) * sw as i64 / i64::from(w)) as usize).collect();
-                Some(Blit { source, sw, sh: source.len() / sw.max(1), x, y, h, x0: x0 as usize, x1: x1 as usize, y0, y1, columns })
+                let sh = source.len() / sw.max(1);
+                let exact = sw == w as usize && sh == h as usize;
+                let columns = if exact {
+                    Vec::new()
+                } else {
+                    (0..w).map(|dx| (i64::from(dx) * sw as i64 / i64::from(w)) as usize).collect()
+                };
+                Some(Blit { source, sw, sh, x, y, h, x0: x0 as usize, x1: x1 as usize, y0, y1, exact, columns })
             })
             .collect();
         if blits.is_empty() {
@@ -672,23 +743,71 @@ impl<'a> Canvas<'a> {
         rows.enumerate().for_each(|(row, out)| {
             let py = top + row as i32;
             for blit in blits.iter().filter(|blit| (blit.y0..blit.y1).contains(&py)) {
-                let sy = (i64::from(py - blit.y) * blit.sh as i64 / i64::from(blit.h)) as usize;
-                let source = &blit.source[sy * blit.sw..(sy + 1) * blit.sw];
-                let columns = &blit.columns[(blit.x0 as i32 - blit.x) as usize..];
-                for (pixel, &column) in out[blit.x0..blit.x1].iter_mut().zip(columns) {
-                    *pixel = source[column];
+                if blit.exact {
+                    let sy = (py - blit.y) as usize;
+                    let sx0 = (blit.x0 as i32 - blit.x) as usize;
+                    let len = blit.x1 - blit.x0;
+                    let source = &blit.source[sy * blit.sw + sx0..sy * blit.sw + sx0 + len];
+                    out[blit.x0..blit.x1].copy_from_slice(source);
+                } else {
+                    let sy = (i64::from(py - blit.y) * blit.sh as i64 / i64::from(blit.h)) as usize;
+                    let source = &blit.source[sy * blit.sw..(sy + 1) * blit.sw];
+                    let columns = &blit.columns[(blit.x0 as i32 - blit.x) as usize..];
+                    for (pixel, &column) in out[blit.x0..blit.x1].iter_mut().zip(columns) {
+                        *pixel = source[column];
+                    }
                 }
             }
         });
     }
 
-    fn blend(&mut self, x: i32, y: i32, color: u32, coverage: u8) {
-        if x >= 0 && x < self.width && y >= 0 && y < self.height {
-            self.touch(y, y + 1);
-            let pixel = &mut self.pixels[(y * self.width + x) as usize];
-            let amount = u32::from(coverage) + u32::from(coverage >> 7);
-            *pixel = mix(*pixel, color, amount);
-            self.alpha_at(x, y, 255, amount);
+    /// Blends an alpha-coverage glyph bitmap onto the canvas, clipping once
+    /// per glyph and touching the row range once instead of per pixel.
+    fn blend_glyph(&mut self, left: i32, top: i32, gw: usize, gh: usize, coverage: &[u8], color: u32) {
+        if gw == 0 || gh == 0 {
+            return;
+        }
+        let x0 = left.max(0);
+        let y0 = top.max(0);
+        let x1 = (left + gw as i32).min(self.width);
+        let y1 = (top + gh as i32).min(self.height);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        self.touch(y0, y1);
+        let stride = self.width as usize;
+        let sx0 = (x0 - left) as usize;
+        let sy0 = (y0 - top) as usize;
+        let span = (x1 - x0) as usize;
+        let rows = (y1 - y0) as usize;
+        if let Some(alpha) = self.alpha.as_deref_mut() {
+            for r in 0..rows {
+                let dst_at = (y0 as usize + r) * stride + x0 as usize;
+                let cov_at = (sy0 + r) * gw + sx0;
+                let dst_row = &mut self.pixels[dst_at..dst_at + span];
+                let alpha_row = &mut alpha[dst_at..dst_at + span];
+                let cov_row = &coverage[cov_at..cov_at + span];
+                for ((pixel, a), &cov) in dst_row.iter_mut().zip(alpha_row.iter_mut()).zip(cov_row) {
+                    if cov > 0 {
+                        let amount = u32::from(cov) + u32::from(cov >> 7);
+                        *pixel = mix(*pixel, color, amount);
+                        *a = if amount >= 256 { 255 } else { toward(*a, 255, amount) };
+                    }
+                }
+            }
+        } else {
+            for r in 0..rows {
+                let dst_at = (y0 as usize + r) * stride + x0 as usize;
+                let cov_at = (sy0 + r) * gw + sx0;
+                let dst_row = &mut self.pixels[dst_at..dst_at + span];
+                let cov_row = &coverage[cov_at..cov_at + span];
+                for (pixel, &cov) in dst_row.iter_mut().zip(cov_row) {
+                    if cov > 0 {
+                        let amount = u32::from(cov) + u32::from(cov >> 7);
+                        *pixel = mix(*pixel, color, amount);
+                    }
+                }
+            }
         }
     }
 }
@@ -706,7 +825,11 @@ fn shrink(frame: &Frame, w: u32, h: u32) -> Option<Vec<u32>> {
         .resize_alg(fir::ResizeAlg::Convolution(fir::FilterType::CatmullRom))
         // The fourth byte is padding, not alpha.
         .use_alpha(false);
-    crate::render::with_resizer(|resizer| resizer.resize(&source, &mut target, &options)).ok()?;
+    if w as usize * h as usize <= 512 * 512 && frame.pixels.len() <= 1024 * 1024 {
+        crate::render::with_small_resizer(|resizer| resizer.resize(&source, &mut target, &options)).ok()?;
+    } else {
+        crate::render::with_resizer(|resizer| resizer.resize(&source, &mut target, &options)).ok()?;
+    }
     Some(pixels)
 }
 
@@ -721,6 +844,7 @@ fn rounded_cover(px: i32, py: i32, x: i32, y: i32, w: i32, h: i32, radius: i32, 
 
 /// How far the middle of the pixel at `(px, py)` is outside that shape,
 /// less than nothing inside it: as far as it is from the nearest edge.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn rounded_outside(px: i32, py: i32, x: i32, y: i32, w: i32, h: i32, radius: i32, inset: f64) -> f64 {
     let (half_w, half_h) = (f64::from(w) / 2.0 - inset, f64::from(h) / 2.0 - inset);
@@ -728,17 +852,19 @@ fn rounded_outside(px: i32, py: i32, x: i32, y: i32, w: i32, h: i32, radius: i32
     // Distance from the middle, less the straight part of each side.
     let across = (f64::from(px) + 0.5 - f64::from(x) - f64::from(w) / 2.0).abs() - (half_w - radius);
     let down = (f64::from(py) + 0.5 - f64::from(y) - f64::from(h) / 2.0).abs() - (half_h - radius);
-    across.max(0.0).hypot(down.max(0.0)) + across.max(down).min(0.0) - radius
+    let (ax, dy) = (across.max(0.0), down.max(0.0));
+    (ax * ax + dy * dy).sqrt() + across.max(down).min(0.0) - radius
 }
 
+#[inline(always)]
 pub fn mix(a: u32, b: u32, amount: u32) -> u32 {
     let lerp = |mask: u32| (((a & mask) * (256 - amount) + (b & mask) * amount) >> 8) & mask;
     lerp(0xFF00FF) | lerp(0x00FF00)
 }
 
 /// How many pixels each core is handed at a time when a whole picture is
-/// worked over.
-const SHARE: usize = 1 << 16;
+/// worked over (128 KiB per chunk for fine work-stealing across hybrid cores).
+const SHARE: usize = 1 << 15;
 
 /// Lays one whole picture back over another of the same size, `amount`/256
 /// opaque, on every core: at 4K that is eight million pixels a frame.
@@ -803,12 +929,38 @@ pub fn changed(now: &[u32], was: &mut [u32], width: usize, only: Option<&[bool]>
             return None;
         }
         let mut span: Option<(usize, usize)> = None;
-        for (now, was) in now.chunks(width).zip(was.chunks(width)) {
-            let Some(first) = now.iter().zip(was).position(|(a, b)| a != b) else { continue };
-            let last = now.iter().zip(was).rposition(|(a, b)| a != b).unwrap_or(first);
+        for (row_now, row_was) in now.chunks(width).zip(was.chunks_mut(width)) {
+            if row_now == row_was {
+                continue;
+            }
+            if let Some((0, last)) = span {
+                if last + 1 == row_now.len() {
+                    row_was.copy_from_slice(row_now);
+                    continue;
+                }
+            }
+            // Coarse 8-pixel scan before pinpointing exact first/last pixel.
+            let first_chunk = row_now.chunks_exact(8).zip(row_was.chunks_exact(8)).position(|(a, b)| a != b);
+            let first = match first_chunk {
+                Some(c) => c * 8 + row_now[c * 8..c * 8 + 8].iter().zip(&row_was[c * 8..c * 8 + 8]).position(|(a, b)| a != b).unwrap_or(0),
+                None => {
+                    let tail = row_now.len() & !7;
+                    tail + row_now[tail..].iter().zip(&row_was[tail..]).position(|(a, b)| a != b).unwrap_or(0)
+                }
+            };
+            let tail_start = row_now.len() & !7;
+            let last = if row_now[tail_start..] != row_was[tail_start..] {
+                tail_start + row_now[tail_start..].iter().zip(&row_was[tail_start..]).rposition(|(a, b)| a != b).unwrap_or(0)
+            } else {
+                let last_chunk = row_now[..tail_start].chunks_exact(8).zip(row_was[..tail_start].chunks_exact(8)).rposition(|(a, b)| a != b);
+                match last_chunk {
+                    Some(c) => c * 8 + row_now[c * 8..c * 8 + 8].iter().zip(&row_was[c * 8..c * 8 + 8]).rposition(|(a, b)| a != b).unwrap_or(0),
+                    None => first,
+                }
+            };
+            row_was[first..=last].copy_from_slice(&row_now[first..=last]);
             span = Some(span.map_or((first, last), |(left, right)| (left.min(first), right.max(last))));
         }
-        was.copy_from_slice(now);
         span
     };
     // A few rows told of are done here: handing them to other cores is
@@ -886,17 +1038,17 @@ impl Text {
         // The interface font is carried along, so that jog looks the same
         // everywhere; `JOG_FONT` names another, and the system's are what
         // is left if neither can be used.
-        let load = |bytes: Vec<u8>| fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).ok();
-        let chosen = std::env::var_os("JOG_FONT").and_then(|path| load(std::fs::read(path).ok()?));
+        let load = |bytes: &[u8]| fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).ok();
+        let chosen = std::env::var_os("JOG_FONT").and_then(|path| load(&std::fs::read(path).ok()?));
         let font = chosen
-            .or_else(|| load(include_bytes!("../assets/Geist-Regular.ttf").to_vec()))
-            .or_else(|| font_files().find_map(|path| load(std::fs::read(path).ok()?)));
+            .or_else(|| load(include_bytes!("../assets/Geist-Regular.ttf")))
+            .or_else(|| font_files().find_map(|path| load(&std::fs::read(path).ok()?)));
         if font.is_none() {
             eprintln!("jog: no usable font found, text will not be drawn (set JOG_FONT to a .ttf file)");
         }
-        let icons = load(include_bytes!("../assets/solar.ttf").to_vec());
+        let icons = load(include_bytes!("../assets/solar.ttf"));
         // Only with the font carried along: another named has no such weight.
-        let medium = std::env::var_os("JOG_FONT").is_none().then(|| load(include_bytes!("../assets/Geist-Medium.ttf").to_vec())).flatten();
+        let medium = std::env::var_os("JOG_FONT").is_none().then(|| load(include_bytes!("../assets/Geist-Medium.ttf"))).flatten();
         Text { font, icons, medium, strong: false, others: Vec::new(), loading: None, sought: HashSet::new(), glyphs: HashMap::new() }
     }
 
@@ -957,7 +1109,14 @@ impl Text {
 
     pub fn width(&mut self, text: &str, px: u32) -> i32 {
         let mut width = 0.0;
+        let poll = self.loading.is_some();
         for c in text.chars() {
+            if !poll {
+                if let Some((metrics, _)) = self.glyphs.get(&(c, px, self.strong)) {
+                    width += metrics.advance_width;
+                    continue;
+                }
+            }
             let which = self.font_with(c);
             width += self.font(which).map_or(0.0, |font| font.metrics(c, Self::size(which, px)).advance_width);
         }
@@ -988,29 +1147,27 @@ impl Text {
         let baseline = y + ((Self::line_height(px) as f32 + ascent + descent) / 2.0).round() as i32;
 
         let mut pen = x as f32;
+        let line_h = Self::line_height(px);
         for c in text.chars() {
             let key = (c, px, self.strong);
-            if !self.glyphs.contains_key(&key) {
+            let (metrics, coverage) = if self.glyphs.contains_key(&key) {
+                &self.glyphs[&key]
+            } else {
                 let which = self.font_with(c);
                 let Some(font) = self.font(which) else { continue };
                 let glyph = font.rasterize(c, Self::size(which, px));
-                self.glyphs.insert(key, glyph);
-            }
-            let (metrics, coverage) = &self.glyphs[&key];
+                self.glyphs.entry(key).or_insert(glyph)
+            };
             let left = pen.round() as i32 + metrics.xmin;
             // An icon sits in the middle of the line, whatever its font
             // takes for a baseline; letters stand on the text's.
             let icon = ('\u{e000}'..='\u{f8ff}').contains(&c);
             let top = match icon {
-                true => y + (Self::line_height(px) - metrics.height as i32) / 2,
+                true => y + (line_h - metrics.height as i32) / 2,
                 false => baseline - metrics.ymin - metrics.height as i32,
             };
-            for (row, line) in coverage.chunks_exact(metrics.width.max(1)).enumerate() {
-                for (column, &amount) in line.iter().enumerate() {
-                    if amount > 0 {
-                        canvas.blend(left + column as i32, top + row as i32, color, amount);
-                    }
-                }
+            if metrics.width > 0 && metrics.height > 0 {
+                canvas.blend_glyph(left, top, metrics.width, metrics.height, coverage, color);
             }
             pen += metrics.advance_width;
         }

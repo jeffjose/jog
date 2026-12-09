@@ -15,12 +15,117 @@
 //! on some managers is a good part of a tenth of a second.
 
 use std::ffi::{c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_void};
+use std::sync::OnceLock;
 
 use libloading::Library;
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use winit::window::Window;
 
 type Display = *mut c_void;
+
+type QueryPointerFn = unsafe extern "C" fn(Display, c_ulong, *mut c_ulong, *mut c_ulong, *mut c_int, *mut c_int, *mut c_int, *mut c_int, *mut c_uint) -> c_int;
+
+/// Cached libX11 + libXext symbols so `pointer_over`, `mark_fullscreen`,
+/// `Backdrop`, and `VideoWindow` never repeat `dlopen`/`dlsym`/`dlclose`.
+struct X11Api {
+    _x11: Library,
+    intern_atom: unsafe extern "C" fn(Display, *const c_char, c_int) -> c_ulong,
+    change_property: unsafe extern "C" fn(Display, c_ulong, c_ulong, c_ulong, c_int, c_int, *const c_uchar, c_int) -> c_int,
+    flush: unsafe extern "C" fn(Display) -> c_int,
+    query_pointer: QueryPointerFn,
+    open_display: unsafe extern "C" fn(*const c_char) -> Display,
+    default_root_window: unsafe extern "C" fn(Display) -> c_ulong,
+    close_display: unsafe extern "C" fn(Display) -> c_int,
+    create_simple_window: unsafe extern "C" fn(Display, c_ulong, c_int, c_int, c_uint, c_uint, c_uint, c_ulong, c_ulong) -> c_ulong,
+    reparent_window: unsafe extern "C" fn(Display, c_ulong, c_ulong, c_int, c_int) -> c_int,
+    map_window: unsafe extern "C" fn(Display, c_ulong) -> c_int,
+    unmap_window: unsafe extern "C" fn(Display, c_ulong) -> c_int,
+    move_resize_window: unsafe extern "C" fn(Display, c_ulong, c_int, c_int, c_uint, c_uint) -> c_int,
+    raise_window: unsafe extern "C" fn(Display, c_ulong) -> c_int,
+    destroy_window: unsafe extern "C" fn(Display, c_ulong) -> c_int,
+    get_attributes: unsafe extern "C" fn(Display, c_ulong, *mut WindowAttributes) -> c_int,
+    create_pixmap: unsafe extern "C" fn(Display, c_ulong, c_uint, c_uint, c_uint) -> c_ulong,
+    free_pixmap: unsafe extern "C" fn(Display, c_ulong) -> c_int,
+    create_gc: unsafe extern "C" fn(Display, c_ulong, c_ulong, *mut c_void) -> *mut c_void,
+    free_gc: unsafe extern "C" fn(Display, *mut c_void) -> c_int,
+    set_background_pixmap: unsafe extern "C" fn(Display, c_ulong, c_ulong) -> c_int,
+    clear_area: unsafe extern "C" fn(Display, c_ulong, c_int, c_int, c_uint, c_uint, c_int) -> c_int,
+    destroy_image: unsafe extern "C" fn(*mut c_void) -> c_int,
+}
+
+// SAFETY: X11 function pointers are immutable process-global symbols kept alive
+// for `'static` by `_x11` inside the `OnceLock`.
+unsafe impl Send for X11Api {}
+unsafe impl Sync for X11Api {}
+
+fn x11_api() -> Option<&'static X11Api> {
+    static API: OnceLock<Option<X11Api>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let x11 = Library::new("libX11.so.6").ok()?;
+        macro_rules! sym {
+            ($name:literal) => {
+                *x11.get(concat!($name, "\0").as_bytes()).ok()?
+            };
+        }
+        Some(X11Api {
+            intern_atom: sym!("XInternAtom"),
+            change_property: sym!("XChangeProperty"),
+            flush: sym!("XFlush"),
+            query_pointer: sym!("XQueryPointer"),
+            open_display: sym!("XOpenDisplay"),
+            default_root_window: sym!("XDefaultRootWindow"),
+            close_display: sym!("XCloseDisplay"),
+            create_simple_window: sym!("XCreateSimpleWindow"),
+            reparent_window: sym!("XReparentWindow"),
+            map_window: sym!("XMapWindow"),
+            unmap_window: sym!("XUnmapWindow"),
+            move_resize_window: sym!("XMoveResizeWindow"),
+            raise_window: sym!("XRaiseWindow"),
+            destroy_window: sym!("XDestroyWindow"),
+            get_attributes: sym!("XGetWindowAttributes"),
+            create_pixmap: sym!("XCreatePixmap"),
+            free_pixmap: sym!("XFreePixmap"),
+            create_gc: sym!("XCreateGC"),
+            free_gc: sym!("XFreeGC"),
+            set_background_pixmap: sym!("XSetWindowBackgroundPixmap"),
+            clear_area: sym!("XClearArea"),
+            destroy_image: sym!("XDestroyImage"),
+            _x11: x11,
+        })
+    })
+    .as_ref()
+}
+
+struct XextApi {
+    _xext: Library,
+    shm_create_image: unsafe extern "C" fn(Display, *mut c_void, c_uint, c_int, *mut c_char, *mut ShmSegmentInfo, c_uint, c_uint) -> *mut c_void,
+    shm_attach: unsafe extern "C" fn(Display, *mut ShmSegmentInfo) -> c_int,
+    shm_detach: unsafe extern "C" fn(Display, *mut ShmSegmentInfo) -> c_int,
+    shm_put_image: unsafe extern "C" fn(Display, c_ulong, *mut c_void, *mut c_void, c_int, c_int, c_int, c_int, c_uint, c_uint, c_int) -> c_int,
+}
+
+unsafe impl Send for XextApi {}
+unsafe impl Sync for XextApi {}
+
+fn xext_api() -> Option<&'static XextApi> {
+    static API: OnceLock<Option<XextApi>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let xext = Library::new("libXext.so.6").ok()?;
+        macro_rules! sym {
+            ($name:literal) => {
+                *xext.get(concat!($name, "\0").as_bytes()).ok()?
+            };
+        }
+        Some(XextApi {
+            shm_create_image: sym!("XShmCreateImage"),
+            shm_attach: sym!("XShmAttach"),
+            shm_detach: sym!("XShmDetach"),
+            shm_put_image: sym!("XShmPutImage"),
+            _xext: xext,
+        })
+    })
+    .as_ref()
+}
 
 /// The X11 display and window behind a window, when it is one.
 fn xlib(window: &Window) -> Option<(Display, c_ulong)> {
@@ -32,20 +137,15 @@ fn xlib(window: &Window) -> Option<(Display, c_ulong)> {
 /// Marks a still-hidden X11 window as fullscreen. Does nothing on another
 /// windowing system, or where libX11 cannot be loaded.
 pub fn mark_fullscreen(window: &Window) {
-    let Some((display, window)) = xlib(window) else { return };
-    // SAFETY: loading libX11 runs only its ordinary library initializers,
-    // and each symbol is given the signature its C header declares.
+    let (Some((display, window)), Some(api)) = (xlib(window), x11_api()) else { return };
+    // SAFETY: cached libX11 symbols called with valid display and window handles.
     unsafe {
-        let Ok(library) = Library::new("libX11.so.6") else { return };
-        let Ok(intern) = library.get::<unsafe extern "C" fn(Display, *const c_char, c_int) -> c_ulong>(b"XInternAtom\0") else { return };
-        let Ok(change) = library.get::<unsafe extern "C" fn(Display, c_ulong, c_ulong, c_ulong, c_int, c_int, *const c_uchar, c_int) -> c_int>(b"XChangeProperty\0") else { return };
-        let Ok(flush) = library.get::<unsafe extern "C" fn(Display) -> c_int>(b"XFlush\0") else { return };
-        let state = intern(display, c"_NET_WM_STATE".as_ptr(), 0);
-        let fullscreen: c_ulong = intern(display, c"_NET_WM_STATE_FULLSCREEN".as_ptr(), 0);
+        let state = (api.intern_atom)(display, c"_NET_WM_STATE".as_ptr(), 0);
+        let fullscreen: c_ulong = (api.intern_atom)(display, c"_NET_WM_STATE_FULLSCREEN".as_ptr(), 0);
         // XA_ATOM is 4; 32-bit items are passed as C longs.
         let value: [c_long; 1] = [fullscreen as c_long];
-        change(display, window, state, 4, 32, 0, value.as_ptr().cast(), 1);
-        flush(display);
+        (api.change_property)(display, window, state, 4, 32, 0, value.as_ptr().cast(), 1);
+        (api.flush)(display);
     }
 }
 
@@ -86,64 +186,14 @@ struct ShmSegmentInfo {
     read_only: c_int,
 }
 
-/// The libX11 and libXext calls a backdrop takes.
-struct Api {
-    _x11: Library,
-    _xext: Library,
-    get_attributes: unsafe extern "C" fn(Display, c_ulong, *mut WindowAttributes) -> c_int,
-    create_pixmap: unsafe extern "C" fn(Display, c_ulong, c_uint, c_uint, c_uint) -> c_ulong,
-    free_pixmap: unsafe extern "C" fn(Display, c_ulong) -> c_int,
-    create_gc: unsafe extern "C" fn(Display, c_ulong, c_ulong, *mut c_void) -> *mut c_void,
-    free_gc: unsafe extern "C" fn(Display, *mut c_void) -> c_int,
-    set_background_pixmap: unsafe extern "C" fn(Display, c_ulong, c_ulong) -> c_int,
-    clear_area: unsafe extern "C" fn(Display, c_ulong, c_int, c_int, c_uint, c_uint, c_int) -> c_int,
-    flush: unsafe extern "C" fn(Display) -> c_int,
-    shm_create_image: unsafe extern "C" fn(Display, *mut c_void, c_uint, c_int, *mut c_char, *mut ShmSegmentInfo, c_uint, c_uint) -> *mut c_void,
-    shm_attach: unsafe extern "C" fn(Display, *mut ShmSegmentInfo) -> c_int,
-    shm_detach: unsafe extern "C" fn(Display, *mut ShmSegmentInfo) -> c_int,
-    shm_put_image: unsafe extern "C" fn(Display, c_ulong, *mut c_void, *mut c_void, c_int, c_int, c_int, c_int, c_uint, c_uint, c_int) -> c_int,
-    destroy_image: unsafe extern "C" fn(*mut c_void) -> c_int,
-}
-
-impl Api {
-    fn load() -> Option<Api> {
-        // SAFETY: as in `mark_fullscreen`.
-        unsafe {
-            let x11 = Library::new("libX11.so.6").ok()?;
-            let xext = Library::new("libXext.so.6").ok()?;
-            macro_rules! symbol {
-                ($library:expr, $name:literal) => {
-                    *$library.get(concat!($name, "\0").as_bytes()).ok()?
-                };
-            }
-            Some(Api {
-                get_attributes: symbol!(x11, "XGetWindowAttributes"),
-                create_pixmap: symbol!(x11, "XCreatePixmap"),
-                free_pixmap: symbol!(x11, "XFreePixmap"),
-                create_gc: symbol!(x11, "XCreateGC"),
-                free_gc: symbol!(x11, "XFreeGC"),
-                set_background_pixmap: symbol!(x11, "XSetWindowBackgroundPixmap"),
-                clear_area: symbol!(x11, "XClearArea"),
-                flush: symbol!(x11, "XFlush"),
-                shm_create_image: symbol!(xext, "XShmCreateImage"),
-                shm_attach: symbol!(xext, "XShmAttach"),
-                shm_detach: symbol!(xext, "XShmDetach"),
-                shm_put_image: symbol!(xext, "XShmPutImage"),
-                destroy_image: symbol!(x11, "XDestroyImage"),
-                _x11: x11,
-                _xext: xext,
-            })
-        }
-    }
-}
-
 /// A window's first picture, as its background: painted by the server
 /// the moment the window is shown. Made, painted into, shown; and
 /// dropped once a frame has reached the window the ordinary way, which
 /// takes the picture back off the background, so that it is not painted
 /// again on a resize.
 pub struct Backdrop {
-    api: Api,
+    x11: &'static X11Api,
+    xext: &'static XextApi,
     display: Display,
     window: c_ulong,
     width: u32,
@@ -168,14 +218,14 @@ impl Backdrop {
         if width == 0 || height == 0 {
             return None;
         }
-        let api = Api::load()?;
+        let (x11, xext) = (x11_api()?, xext_api()?);
         let bytes = width as usize * height as usize * 4;
         // SAFETY: the calls are given valid handles and buffers of the
         // sizes they are told; the shared segment outlives its use by the
         // server, which is told of its end before it is unmapped.
         unsafe {
             let mut attributes = std::mem::zeroed::<WindowAttributes>();
-            if (api.get_attributes)(display, window, &mut attributes) == 0 || attributes.depth != 24 {
+            if (x11.get_attributes)(display, window, &mut attributes) == 0 || attributes.depth != 24 {
                 return None;
             }
             let shmid = libc::shmget(libc::IPC_PRIVATE, bytes, libc::IPC_CREAT | 0o600);
@@ -190,18 +240,18 @@ impl Backdrop {
             }
             let mut info = Box::new(ShmSegmentInfo { shmseg: 0, shmid, shmaddr: shmaddr.cast(), read_only: 1 });
             // ZPixmap is 2.
-            let image = (api.shm_create_image)(display, attributes.visual, 24, 2, shmaddr.cast(), &mut *info, width, height);
+            let image = (xext.shm_create_image)(display, attributes.visual, 24, 2, shmaddr.cast(), &mut *info, width, height);
             if image.is_null() {
                 libc::shmdt(shmaddr);
                 return None;
             }
-            if (api.shm_attach)(display, &mut *info) == 0 {
-                (api.destroy_image)(image);
+            if (xext.shm_attach)(display, &mut *info) == 0 {
+                (x11.destroy_image)(image);
                 libc::shmdt(shmaddr);
                 return None;
             }
-            let pixmap = (api.create_pixmap)(display, window, width, height, 24);
-            Some(Backdrop { api, display, window, width, height, pixmap, image, info, shown: false })
+            let pixmap = (x11.create_pixmap)(display, window, width, height, 24);
+            Some(Backdrop { x11, xext, display, window, width, height, pixmap, image, info, shown: false })
         }
     }
 
@@ -218,13 +268,13 @@ impl Backdrop {
         // SAFETY: as in `new`; the server lets the segment go once it has
         // taken the picture, which it does in order.
         unsafe {
-            let gc = (self.api.create_gc)(self.display, self.pixmap, 0, std::ptr::null_mut());
-            (self.api.shm_put_image)(self.display, self.pixmap, gc, self.image, 0, 0, 0, 0, self.width, self.height, 0);
-            (self.api.set_background_pixmap)(self.display, self.window, self.pixmap);
-            (self.api.clear_area)(self.display, self.window, 0, 0, 0, 0, 0);
-            (self.api.shm_detach)(self.display, &mut *self.info);
-            (self.api.free_gc)(self.display, gc);
-            (self.api.flush)(self.display);
+            let gc = (self.x11.create_gc)(self.display, self.pixmap, 0, std::ptr::null_mut());
+            (self.xext.shm_put_image)(self.display, self.pixmap, gc, self.image, 0, 0, 0, 0, self.width, self.height, 0);
+            (self.x11.set_background_pixmap)(self.display, self.window, self.pixmap);
+            (self.x11.clear_area)(self.display, self.window, 0, 0, 0, 0, 0);
+            (self.xext.shm_detach)(self.display, &mut *self.info);
+            (self.x11.free_gc)(self.display, gc);
+            (self.x11.flush)(self.display);
         }
         self.shown = true;
     }
@@ -235,13 +285,13 @@ impl Drop for Backdrop {
         // SAFETY: the handles are the ones `new` made, freed once.
         unsafe {
             if !self.shown {
-                (self.api.shm_detach)(self.display, &mut *self.info);
+                (self.xext.shm_detach)(self.display, &mut *self.info);
             }
             // No background pixmap: `None` is 0.
-            (self.api.set_background_pixmap)(self.display, self.window, 0);
-            (self.api.free_pixmap)(self.display, self.pixmap);
-            (self.api.destroy_image)(self.image);
-            (self.api.flush)(self.display);
+            (self.x11.set_background_pixmap)(self.display, self.window, 0);
+            (self.x11.free_pixmap)(self.display, self.pixmap);
+            (self.x11.destroy_image)(self.image);
+            (self.x11.flush)(self.display);
             libc::shmdt(self.info.shmaddr.cast());
         }
     }
@@ -253,20 +303,14 @@ impl Drop for Backdrop {
 /// the keys go on to jog's window around it; nor does the window mpv
 /// makes inside it, told not to.
 pub struct VideoWindow {
-    _x11: Library,
+    x11: &'static X11Api,
     display: Display,
     id: c_ulong,
-    map: unsafe extern "C" fn(Display, c_ulong) -> c_int,
-    unmap: unsafe extern "C" fn(Display, c_ulong) -> c_int,
-    move_resize: unsafe extern "C" fn(Display, c_ulong, c_int, c_int, c_uint, c_uint) -> c_int,
-    raise: unsafe extern "C" fn(Display, c_ulong) -> c_int,
-    destroy: unsafe extern "C" fn(Display, c_ulong) -> c_int,
-    flush: unsafe extern "C" fn(Display) -> c_int,
     place: [i32; 4],
     shown: bool,
     /// Made before jog's window, on a connection of its own, which it
     /// closes when it goes: to be put inside jog's once that is up.
-    own_display: Option<unsafe extern "C" fn(Display) -> c_int>,
+    own_display: bool,
 }
 
 impl VideoWindow {
@@ -274,9 +318,10 @@ impl VideoWindow {
     /// system, or without libX11.
     pub fn new(window: &Window) -> Option<VideoWindow> {
         let (display, parent) = xlib(window)?;
+        let x11 = x11_api()?;
         // SAFETY: as in `mark_fullscreen`; the window made is a child of a
         // live window, on the display it belongs to.
-        unsafe { Self::made(Library::new("libX11.so.6").ok()?, display, parent, None) }
+        unsafe { Self::made(x11, display, parent, false) }
     }
 
     /// One made before jog's window is, on a connection of its own to the
@@ -284,20 +329,17 @@ impl VideoWindow {
     /// to be put inside jog's window with `adopt` once that is up. `None`
     /// without an X11 display.
     pub fn early() -> Option<VideoWindow> {
+        let x11 = x11_api()?;
         // SAFETY: as in `mark_fullscreen`; the connection is this one's own,
         // used on this thread alone and closed when it goes.
         unsafe {
-            let x11 = Library::new("libX11.so.6").ok()?;
-            let open: unsafe extern "C" fn(*const c_char) -> Display = *x11.get(b"XOpenDisplay\0").ok()?;
-            let root: unsafe extern "C" fn(Display) -> c_ulong = *x11.get(b"XDefaultRootWindow\0").ok()?;
-            let close: unsafe extern "C" fn(Display) -> c_int = *x11.get(b"XCloseDisplay\0").ok()?;
-            let display = open(std::ptr::null());
+            let display = (x11.open_display)(std::ptr::null());
             if display.is_null() {
                 return None;
             }
-            let made = Self::made(x11, display, root(display), Some(close));
+            let made = Self::made(x11, display, (x11.default_root_window)(display), true);
             if made.is_none() {
-                close(display);
+                (x11.close_display)(display);
             }
             made
         }
@@ -310,9 +352,8 @@ impl VideoWindow {
         // SAFETY: as in `mark_fullscreen`; both windows are live, and this
         // one is on its own connection, which the call goes over.
         unsafe {
-            let Ok(reparent) = self._x11.get::<unsafe extern "C" fn(Display, c_ulong, c_ulong, c_int, c_int) -> c_int>(b"XReparentWindow\0") else { return false };
-            reparent(self.display, self.id, parent, 0, 0);
-            (self.flush)(self.display);
+            (self.x11.reparent_window)(self.display, self.id, parent, 0, 0);
+            (self.x11.flush)(self.display);
         }
         true
     }
@@ -321,33 +362,13 @@ impl VideoWindow {
     ///
     /// # Safety
     /// `display` is a live connection, and `parent` a window on it.
-    unsafe fn made(x11: Library, display: Display, parent: c_ulong, own_display: Option<unsafe extern "C" fn(Display) -> c_int>) -> Option<VideoWindow> {
-        macro_rules! symbol {
-            ($name:literal) => {
-                *x11.get(concat!($name, "\0").as_bytes()).ok()?
-            };
-        }
-        let create: unsafe extern "C" fn(Display, c_ulong, c_int, c_int, c_uint, c_uint, c_uint, c_ulong, c_ulong) -> c_ulong = symbol!("XCreateSimpleWindow");
-        let flush: unsafe extern "C" fn(Display) -> c_int = symbol!("XFlush");
-        let id = create(display, parent, 0, 0, 1, 1, 0, 0, 0);
+    unsafe fn made(x11: &'static X11Api, display: Display, parent: c_ulong, own_display: bool) -> Option<VideoWindow> {
+        let id = (x11.create_simple_window)(display, parent, 0, 0, 1, 1, 0, 0, 0);
         if id == 0 {
             return None;
         }
-        flush(display);
-        Some(VideoWindow {
-            map: symbol!("XMapWindow"),
-            unmap: symbol!("XUnmapWindow"),
-            move_resize: symbol!("XMoveResizeWindow"),
-            raise: symbol!("XRaiseWindow"),
-            destroy: symbol!("XDestroyWindow"),
-            flush,
-            display,
-            id,
-            place: [0, 0, 1, 1],
-            shown: false,
-            own_display,
-            _x11: x11,
-        })
+        (x11.flush)(display);
+        Some(VideoWindow { x11, display, id, place: [0, 0, 1, 1], shown: false, own_display })
     }
 
     /// Its X11 id, for the player's `wid`.
@@ -363,22 +384,22 @@ impl VideoWindow {
             match place.filter(|[_, _, w, h]| *w > 0 && *h > 0) {
                 Some(place) => {
                     if place != self.place {
-                        (self.move_resize)(self.display, self.id, place[0], place[1], place[2] as c_uint, place[3] as c_uint);
+                        (self.x11.move_resize_window)(self.display, self.id, place[0], place[1], place[2] as c_uint, place[3] as c_uint);
                         self.place = place;
                     }
                     if !self.shown {
-                        (self.map)(self.display, self.id);
-                        (self.raise)(self.display, self.id);
+                        (self.x11.map_window)(self.display, self.id);
+                        (self.x11.raise_window)(self.display, self.id);
                         self.shown = true;
                     }
                 }
                 None if self.shown => {
-                    (self.unmap)(self.display, self.id);
+                    (self.x11.unmap_window)(self.display, self.id);
                     self.shown = false;
                 }
                 None => return,
             }
-            (self.flush)(self.display);
+            (self.x11.flush)(self.display);
         }
     }
 
@@ -392,10 +413,10 @@ impl Drop for VideoWindow {
         // SAFETY: the window made in `new`, destroyed once; and the
         // connection, when its own, closed after it.
         unsafe {
-            (self.destroy)(self.display, self.id);
-            (self.flush)(self.display);
-            if let Some(close) = self.own_display {
-                close(self.display);
+            (self.x11.destroy_window)(self.display, self.id);
+            (self.x11.flush)(self.display);
+            if self.own_display {
+                (self.x11.close_display)(self.display);
             }
         }
     }
@@ -406,14 +427,12 @@ impl Drop for VideoWindow {
 /// cannot be asked.
 pub fn pointer_over(window: &Window) -> Option<bool> {
     let (display, id) = xlib(window)?;
+    let x11 = x11_api()?;
     // SAFETY: as in `mark_fullscreen`; every pointer the call writes to
     // is to a local of the type it writes.
     unsafe {
-        let x11 = Library::new("libX11.so.6").ok()?;
-        type Query = unsafe extern "C" fn(Display, c_ulong, *mut c_ulong, *mut c_ulong, *mut c_int, *mut c_int, *mut c_int, *mut c_int, *mut c_uint) -> c_int;
-        let query: Query = *x11.get(b"XQueryPointer\0").ok()?;
         let (mut root, mut child, mut root_x, mut root_y, mut x, mut y, mut mask) = (0, 0, 0, 0, 0, 0, 0);
-        if query(display, id, &mut root, &mut child, &mut root_x, &mut root_y, &mut x, &mut y, &mut mask) == 0 {
+        if (x11.query_pointer)(display, id, &mut root, &mut child, &mut root_x, &mut root_y, &mut x, &mut y, &mut mask) == 0 {
             return Some(false);
         }
         let size = window.inner_size();

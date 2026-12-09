@@ -36,23 +36,52 @@ pub fn draw_image(dst: &mut [u32], window: (u32, u32), frame: &Frame, picture: u
 
     if (frame.width, frame.height) == (layout.width, layout.height) {
         let (left, top) = ((visible.x0 - layout.x) as usize, (visible.y0 - layout.y) as usize);
-        dst.par_chunks_exact_mut(win_w as usize).enumerate().for_each(|(y, row)| {
-            if !rows.contains(&y) {
-                return row.fill(background);
+        let win_w_u = win_w as usize;
+        let win_h_u = win_h as usize;
+        // Full-window exact-size copy: flat parallel memcpy with fine 128 KiB
+        // chunks so fast P-cores steal tail work on hybrid P/E-core CPUs.
+        if span.start == 0 && span.end == win_w_u && rows.start == 0 && rows.end == win_h_u && left == 0 && top == 0 && fw == win_w_u {
+            let n = (win_w_u * win_h_u).min(dst.len()).min(pixels.len());
+            dst[..n].par_chunks_mut(1 << 15).zip(pixels[..n].par_chunks(1 << 15)).for_each(|(d, s)| d.copy_from_slice(s));
+            return;
+        }
+        let full_w = span.start == 0 && span.end == win_w_u;
+        let band_rows = 8usize;
+        dst.par_chunks_mut(win_w_u * band_rows).enumerate().for_each(|(band, chunk)| {
+            let y_base = band * band_rows;
+            for (dy, row) in chunk.chunks_exact_mut(win_w_u).enumerate() {
+                let y = y_base + dy;
+                if y < rows.start || y >= rows.end {
+                    row.fill(background);
+                    continue;
+                }
+                let source = &pixels[(top + y - rows.start) * fw + left..][..span.len()];
+                if !full_w {
+                    clear_around(row, &span, background);
+                }
+                row[span.clone()].copy_from_slice(source);
             }
-            let source = &pixels[(top + y - rows.start) * fw + left..][..span.len()];
-            clear_around(row, &span, background);
-            row[span.clone()].copy_from_slice(source);
         });
         return;
     }
     if smooth {
-        // The margins first, then the picture straight into the window
-        // buffer, its rows taken by the scaler as they lie in the window.
-        dst.par_chunks_exact_mut(win_w as usize).enumerate().for_each(|(y, row)| match rows.contains(&y) {
-            true => clear_around(row, &span, background),
-            false => row.fill(background),
-        });
+        // Only clear margins when the visible picture does not cover the whole window.
+        let win_w_u = win_w as usize;
+        let win_h_u = win_h as usize;
+        if rows.start > 0 || rows.end < win_h_u || span.start > 0 || span.end < win_w_u {
+            let band_rows = 8usize;
+            dst.par_chunks_mut(win_w_u * band_rows).enumerate().for_each(|(band, chunk)| {
+                let y_base = band * band_rows;
+                for (dy, row) in chunk.chunks_exact_mut(win_w_u).enumerate() {
+                    let y = y_base + dy;
+                    if y >= rows.start && y < rows.end {
+                        clear_around(row, &span, background);
+                    } else {
+                        row.fill(background);
+                    }
+                }
+            });
+        }
         if resample(dst, win_w as usize, frame, pixels, layout, &visible).is_ok() {
             return;
         }
@@ -62,17 +91,27 @@ pub fn draw_image(dst: &mut [u32], window: (u32, u32), frame: &Frame, picture: u
     let nearest = |at: i32, shown: u32, source: usize| {
         ((at as u64 * 2 + 1) * source as u64 / (u64::from(shown) * 2)).min(source as u64 - 1) as usize
     };
-    let columns: Vec<usize> =
-        (visible.x0..visible.x1).map(|x| nearest(x - layout.x, layout.width, fw)).collect();
-    dst.par_chunks_exact_mut(win_w as usize).enumerate().for_each(|(y, row)| {
-        if !rows.contains(&y) {
-            return row.fill(background);
-        }
-        clear_around(row, &span, background);
-        let from = nearest(y as i32 - layout.y, layout.height, fh) * fw;
-        let source = &pixels[from..from + fw];
-        for (pixel, &column) in row[span.clone()].iter_mut().zip(&columns) {
-            *pixel = source[column];
+    let columns: Vec<u32> =
+        (visible.x0..visible.x1).map(|x| nearest(x - layout.x, layout.width, fw) as u32).collect();
+    let win_w_u = win_w as usize;
+    let full_w = span.start == 0 && span.end == win_w_u;
+    let band_rows = 8usize;
+    dst.par_chunks_mut(win_w_u * band_rows).enumerate().for_each(|(band, chunk)| {
+        let y_base = band * band_rows;
+        for (dy, row) in chunk.chunks_exact_mut(win_w_u).enumerate() {
+            let y = y_base + dy;
+            if y < rows.start || y >= rows.end {
+                row.fill(background);
+                continue;
+            }
+            if !full_w {
+                clear_around(row, &span, background);
+            }
+            let from = nearest(y as i32 - layout.y, layout.height, fh) * fw;
+            let source = &pixels[from..from + fw];
+            for (pixel, &column) in row[span.clone()].iter_mut().zip(&columns) {
+                *pixel = source[column as usize];
+            }
         }
     });
 }
@@ -174,13 +213,6 @@ fn resample(dst: &mut [u32], win_w: usize, frame: &Frame, pixels: &[u32], layout
         bytemuck::cast_slice(pixels),
         fir::PixelType::U8x4,
     )?;
-    let mut target = Strided {
-        pixels: dst,
-        offset: visible.y0 as usize * win_w + visible.x0 as usize,
-        stride: win_w,
-        width,
-        height,
-    };
     let options = fir::ResizeOptions::new()
         .resize_alg(fir::ResizeAlg::Convolution(fir::FilterType::CatmullRom))
         .crop(
@@ -191,8 +223,29 @@ fn resample(dst: &mut [u32], win_w: usize, frame: &Frame, pixels: &[u32], layout
         )
         // The fourth byte is padding, not alpha.
         .use_alpha(false);
+    // Full-width visible region (always true when zoomed in): write into a
+    // contiguous `Image` view using the drawing thread's dedicated warm resizer.
+    if visible.x0 == 0 && width as usize == win_w {
+        let start = visible.y0 as usize * win_w;
+        let end = visible.y1 as usize * win_w;
+        let mut target = fir::images::Image::from_slice_u8(
+            width,
+            height,
+            bytemuck::cast_slice_mut(&mut dst[start..end]),
+            fir::PixelType::U8x4,
+        )?;
+        with_draw_resizer(|resizer| resizer.resize(&source, &mut target, &options))?;
+        return Ok(());
+    }
+    let mut target = Strided {
+        pixels: dst,
+        offset: visible.y0 as usize * win_w + visible.x0 as usize,
+        stride: win_w,
+        width,
+        height,
+    };
     let source = source.image_view::<fir::pixels::U8x4>().ok_or("pixel type")?;
-    with_resizer(|resizer| resizer.resize_typed(&source, &mut target, &options))?;
+    with_draw_resizer(|resizer| resizer.resize_typed(&source, &mut target, &options))?;
     Ok(())
 }
 
@@ -201,18 +254,39 @@ fn resample(dst: &mut [u32], win_w: usize, frame: &Frame, pixels: &[u32], layout
 /// tens of megabytes, which a scaler made afresh for every picture has
 /// the system hand out and then writes through with zeros, several
 /// milliseconds of nothing before the scaling begins.
+///
+/// Separate pools for large (full-screen) and small (thumbnail) resizers keep
+/// a thumbnail burst from allocating and dropping large buffers or fighting
+/// over the screen-sized resizers.
+/// Dedicated resizer for the drawing thread so interactive zoom/pan always
+/// reuses a warm screen-sized U8x4 working buffer without contending with
+/// background U8x3 decode resizers.
+static DRAW_RESIZER: Mutex<Option<fir::Resizer>> = Mutex::new(None);
 static RESIZERS: Mutex<Vec<fir::Resizer>> = Mutex::new(Vec::new());
-/// Enough for the thread drawing the window and a decode thread at once,
-/// which is the usual case; a burst of decodes takes fresh scalers and
-/// lets them go, rather than keep a screenful of memory for each.
-const RESIZERS_KEPT: usize = 2;
+static SMALL_RESIZERS: Mutex<Vec<fir::Resizer>> = Mutex::new(Vec::new());
+const RESIZERS_KEPT: usize = 4;
+const SMALL_RESIZERS_KEPT: usize = 8;
+
+fn with_draw_resizer<R>(scale: impl FnOnce(&mut fir::Resizer) -> R) -> R {
+    let mut guard = DRAW_RESIZER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let resizer = guard.get_or_insert_with(fir::Resizer::new);
+    scale(resizer)
+}
 
 pub fn with_resizer<R>(scale: impl FnOnce(&mut fir::Resizer) -> R) -> R {
-    let taken = RESIZERS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).pop();
+    with_resizer_in(&RESIZERS, RESIZERS_KEPT, scale)
+}
+
+pub fn with_small_resizer<R>(scale: impl FnOnce(&mut fir::Resizer) -> R) -> R {
+    with_resizer_in(&SMALL_RESIZERS, SMALL_RESIZERS_KEPT, scale)
+}
+
+fn with_resizer_in<R>(pool: &Mutex<Vec<fir::Resizer>>, cap: usize, scale: impl FnOnce(&mut fir::Resizer) -> R) -> R {
+    let taken = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).pop();
     let mut resizer = taken.unwrap_or_else(fir::Resizer::new);
     let result = scale(&mut resizer);
-    let mut kept = RESIZERS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if kept.len() < RESIZERS_KEPT {
+    let mut kept = pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if kept.len() < cap {
         kept.push(resizer);
     }
     result

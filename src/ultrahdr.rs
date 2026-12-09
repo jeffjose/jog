@@ -203,13 +203,21 @@ fn value(text: &str, name: &str) -> Option<Vec<f32>> {
     None
 }
 
-/// The HDR rendition of a picture, its gain map already the same size, as
-/// an SDR screen can show it: scaled so that the most boost the picture
-/// is meant to have reaches the screen's white and no more.
-pub fn compose(sdr: &RgbImage, gain: &RgbImage, meta: &Meta) -> RgbImage {
-    // The gain map's values are 8 bits, so each channel's boost for each
-    // of them is worked out once.
-    let boost: [[f32; 256]; 3] = std::array::from_fn(|channel| {
+const STEPS: usize = 4096;
+
+/// Cached sRGB -> linear and linear -> sRGB LUTs so Ultra HDR rendering never
+/// recomputes 4,353 `powf` calls per frame.
+fn luts() -> &'static ([f32; 256], Vec<u8>) {
+    static LUTS: std::sync::OnceLock<([f32; 256], Vec<u8>)> = std::sync::OnceLock::new();
+    LUTS.get_or_init(|| {
+        let to_linear: [f32; 256] = std::array::from_fn(|value| srgb_to_linear(value as f32 / 255.0));
+        let to_screen: Vec<u8> = (0..=STEPS).map(|step| (linear_to_srgb(step as f32 / STEPS as f32) * 255.0).round() as u8).collect();
+        (to_linear, to_screen)
+    })
+}
+
+fn boost_table(meta: &Meta) -> [[f32; 256]; 3] {
+    std::array::from_fn(|channel| {
         std::array::from_fn(|value| {
             let mut weight = value as f32 / 255.0;
             if meta.gamma[channel] != 1.0 && meta.gamma[channel] > 0.0 {
@@ -218,24 +226,79 @@ pub fn compose(sdr: &RgbImage, gain: &RgbImage, meta: &Meta) -> RgbImage {
             let stops = meta.min[channel] * (1.0 - weight) + meta.max[channel] * weight;
             stops.exp2()
         })
-    });
-    let to_linear: [f32; 256] = std::array::from_fn(|value| srgb_to_linear(value as f32 / 255.0));
+    })
+}
+
+/// The HDR rendition of a picture, its gain map already the same size, as
+/// an SDR screen can show it: scaled so that the most boost the picture
+/// is meant to have reaches the screen's white and no more.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn compose(sdr: &RgbImage, gain: &RgbImage, meta: &Meta) -> RgbImage {
+    let boost = boost_table(meta);
+    let (to_linear, to_screen) = luts();
     let scale = 1.0 / meta.capacity_max.max(meta.max.iter().copied().fold(0.0, f32::max)).exp2();
-    // Back to the screen's curve: by a table fine enough that no step
-    // shows in a smooth sky.
-    const STEPS: usize = 4096;
-    let to_screen: Vec<u8> = (0..=STEPS).map(|step| (linear_to_srgb(step as f32 / STEPS as f32) * 255.0).round() as u8).collect();
     let (width, height) = sdr.dimensions();
-    let mut out = RgbImage::new(width, height);
-    out.par_chunks_mut(width as usize * 3).zip(sdr.par_chunks(width as usize * 3)).zip(gain.par_chunks(width as usize * 3)).for_each(|((out, sdr), gain)| {
-        for at in 0..out.len() {
-            let channel = at % 3;
-            let lit = (to_linear[sdr[at] as usize] + meta.offset_sdr[channel]) * boost[channel][gain[at] as usize] - meta.offset_hdr[channel];
-            let shown = (lit * scale).clamp(0.0, 1.0);
-            out[at] = to_screen[(shown * STEPS as f32) as usize];
-        }
-    });
-    out
+    let len = width as usize * height as usize * 3;
+    let mut out = Vec::with_capacity(len);
+    let spare = &mut out.spare_capacity_mut()[..len];
+    let row_bytes = width as usize * 3;
+    let (off_s, off_h) = (meta.offset_sdr, meta.offset_hdr);
+    let steps_f = STEPS as f32;
+    if row_bytes > 0 {
+        spare
+            .par_chunks_exact_mut(row_bytes)
+            .zip(sdr.as_raw().par_chunks_exact(row_bytes))
+            .zip(gain.as_raw().par_chunks_exact(row_bytes))
+            .for_each(|((out_row, sdr_row), gain_row)| {
+                for ((o, s), g) in out_row.chunks_exact_mut(3).zip(sdr_row.chunks_exact(3)).zip(gain_row.chunks_exact(3)) {
+                    let r = (((to_linear[s[0] as usize] + off_s[0]) * boost[0][g[0] as usize] - off_h[0]) * scale).clamp(0.0, 1.0);
+                    let gr = (((to_linear[s[1] as usize] + off_s[1]) * boost[1][g[1] as usize] - off_h[1]) * scale).clamp(0.0, 1.0);
+                    let b = (((to_linear[s[2] as usize] + off_s[2]) * boost[2][g[2] as usize] - off_h[2]) * scale).clamp(0.0, 1.0);
+                    o[0].write(to_screen[(r * steps_f) as usize]);
+                    o[1].write(to_screen[(gr * steps_f) as usize]);
+                    o[2].write(to_screen[(b * steps_f) as usize]);
+                }
+            });
+    }
+    // SAFETY: Every byte in `0..len` was written above.
+    unsafe { out.set_len(len) };
+    RgbImage::from_raw(width, height, out).expect("buffer matches dimensions")
+}
+
+/// Fused Ultra HDR composition straight into `0RGB` `Vec<u32>`, skipping the
+/// intermediate `RgbImage` allocation and `to_pixels` conversion pass.
+pub fn compose_to_pixels(sdr: &RgbImage, gain: &RgbImage, meta: &Meta) -> Vec<u32> {
+    let boost = boost_table(meta);
+    let (to_linear, to_screen) = luts();
+    let scale = 1.0 / meta.capacity_max.max(meta.max.iter().copied().fold(0.0, f32::max)).exp2();
+    let (width, height) = sdr.dimensions();
+    let len = width as usize * height as usize;
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut pixels = Vec::with_capacity(len);
+    let spare = &mut pixels.spare_capacity_mut()[..len];
+    let w = width as usize;
+    let (off_s, off_h) = (meta.offset_sdr, meta.offset_hdr);
+    let steps_f = STEPS as f32;
+    spare
+        .par_chunks_exact_mut(w)
+        .zip(sdr.as_raw().par_chunks_exact(w * 3))
+        .zip(gain.as_raw().par_chunks_exact(w * 3))
+        .for_each(|((out_row, sdr_row), gain_row)| {
+            for ((o, s), g) in out_row.iter_mut().zip(sdr_row.chunks_exact(3)).zip(gain_row.chunks_exact(3)) {
+                let r = (((to_linear[s[0] as usize] + off_s[0]) * boost[0][g[0] as usize] - off_h[0]) * scale).clamp(0.0, 1.0);
+                let gr = (((to_linear[s[1] as usize] + off_s[1]) * boost[1][g[1] as usize] - off_h[1]) * scale).clamp(0.0, 1.0);
+                let b = (((to_linear[s[2] as usize] + off_s[2]) * boost[2][g[2] as usize] - off_h[2]) * scale).clamp(0.0, 1.0);
+                let pr = u32::from(to_screen[(r * steps_f) as usize]);
+                let pg = u32::from(to_screen[(gr * steps_f) as usize]);
+                let pb = u32::from(to_screen[(b * steps_f) as usize]);
+                o.write(pr << 16 | pg << 8 | pb);
+            }
+        });
+    // SAFETY: Every pixel in `0..len` was written above.
+    unsafe { pixels.set_len(len) };
+    pixels
 }
 
 fn srgb_to_linear(value: f32) -> f32 {

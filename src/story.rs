@@ -79,17 +79,27 @@ pub fn length(path: &Path) -> Option<f64> {
 
 /// Whether a picture is all but one color: the black, white or tinted
 /// frame a video fades in from, which says nothing about what is in it.
-/// A scattering of its pixels is enough to tell.
+/// A scattering of its pixels is enough to tell, computed in a single pass.
 pub fn is_flat(pixels: &[u32]) -> bool {
     let step = (pixels.len() / 2000).max(1);
-    let samples = || pixels.iter().step_by(step);
-    let count = samples().count().max(1) as f64;
-    (0..3).all(|channel| {
-        let level = |pixel: &u32| f64::from(pixel >> (8 * channel) & 0xFF);
-        let mean = samples().map(level).sum::<f64>() / count;
-        let variance = samples().map(|pixel| (level(pixel) - mean).powi(2)).sum::<f64>() / count;
-        variance.sqrt() < FLAT_SPREAD
-    })
+    let (mut sr, mut sg, mut sb) = (0u64, 0u64, 0u64);
+    let (mut qr, mut qg, mut qb) = (0u64, 0u64, 0u64);
+    let mut n = 0u64;
+    for &pixel in pixels.iter().step_by(step) {
+        let r = u64::from(pixel >> 16 & 0xFF);
+        let g = u64::from(pixel >> 8 & 0xFF);
+        let b = u64::from(pixel & 0xFF);
+        sr += r; sg += g; sb += b;
+        qr += r * r; qg += g * g; qb += b * b;
+        n += 1;
+    }
+    let count = n.max(1) as f64;
+    let limit = FLAT_SPREAD * FLAT_SPREAD;
+    let flat = |sum: u64, sq: u64| {
+        let mean = sum as f64 / count;
+        (sq as f64 / count - mean * mean).max(0.0) < limit
+    };
+    flat(sr, qr) && flat(sg, qg) && flat(sb, qb)
 }
 
 /// How little the levels of a color may vary, on a scale of 256, for a
@@ -108,11 +118,11 @@ pub fn bmp_frames(mut bytes: &[u8]) -> Vec<Frame> {
         }
         let (file, rest) = bytes.split_at(size);
         bytes = rest;
-        let Ok(image) = image::load_from_memory_with_format(file, image::ImageFormat::Bmp) else { break };
+        let Ok((image, _)) = crate::decode::decode_bmp_fast(file) else { break };
         let image = image.into_rgb8();
         let (width, height) = image.dimensions();
-        let pixels = image.as_raw().chunks_exact(3).map(|p| u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2]));
-        frames.push(Frame::still(width, height, (width, height), pixels.collect()));
+        let pixels = crate::decode::to_pixels(&image);
+        frames.push(Frame::still(width, height, (width, height), pixels));
     }
     frames
 }

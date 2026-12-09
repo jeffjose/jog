@@ -1123,6 +1123,9 @@ pub struct App {
     /// drawn, and what the window was last handed, to tell what changes.
     asked: Cell<bool>,
     presented: Vec<u32>,
+    /// Whether `presented` holds the pixels currently on screen (kept separate
+    /// from `presented.len()` so the pre-allocated buffer is not dropped on clear).
+    presented_valid: bool,
     animating: Cell<bool>,
     /// Whether the whole window was painted afresh this frame, so that
     /// comparing it with the last would only find everything changed.
@@ -1977,6 +1980,7 @@ impl App {
             frame_began: None,
             asked: Cell::new(false),
             presented: Vec::new(),
+            presented_valid: false,
             animating: Cell::new(false),
             repainted: Cell::new(false),
             backdrop: None,
@@ -4291,7 +4295,7 @@ impl ApplicationHandler<Event> for App {
         for buffer in [&mut self.scene, &mut self.presented] {
             *buffer = ui::blank(width as usize * height as usize);
         }
-        self.presented.clear();
+        self.presented_valid = false;
         if self.options.debug {
             eprintln!("jog: {:>7.1?} start buffers ready, {:.1?} since the loop began", creating.elapsed(), self.perf.arrived.elapsed());
         }
@@ -4318,9 +4322,8 @@ impl ApplicationHandler<Event> for App {
         if self.options.fullscreen && self.snapshot.is_none() {
             let id = self.id();
             let small = std::fs::metadata(&self.files[id]).is_ok_and(|meta| meta.len() <= QUICK_FILE);
-            let until = Instant::now() + FIRST_FRAME_WAIT;
-            while small && self.loader.fitted(id).is_none() && Instant::now() < until {
-                std::thread::sleep(Duration::from_millis(1));
+            if small {
+                self.loader.wait_fitted(id, FIRST_FRAME_WAIT);
             }
         }
         self.refresh();
@@ -4595,7 +4598,7 @@ impl App {
                         _ => "uncovered",
                     });
                 }
-                self.presented.clear();
+                self.presented_valid = false;
                 // Any of these says the window manager has put the window up.
                 self.focused_once = true;
                 // The pointer coming in is told where it is next: no move.

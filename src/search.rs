@@ -142,6 +142,18 @@ impl Query {
         if self.alternatives.is_empty() {
             return Some(0);
         }
+        // Zero-allocation stack lowercasing for ASCII filenames <= 256 bytes
+        // (virtually every file on disk).
+        if file.name.is_ascii() && file.name.len() <= 256 {
+            let mut buf = [0u8; 256];
+            let len = file.name.len();
+            for (dst, &src) in buf[..len].iter_mut().zip(file.name.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            // SAFETY: lowercasing ASCII bytes preserves valid UTF-8.
+            let name = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+            return self.alternatives.iter().filter_map(|terms| Self::score_terms(terms, file, name, loose)).max();
+        }
         let name = file.name.to_lowercase();
         self.alternatives.iter().filter_map(|terms| Self::score_terms(terms, file, &name, loose)).max()
     }
@@ -154,7 +166,7 @@ impl Query {
                 // which counts for less than any match in a name.
                 // Being together as typed, a match in a path is found the first
                 // time through or not at all: not looked for again loosely.
-                Term::Fuzzy(letters, typed) => fuzzy(letters, &name, loose).or_else(|| file.folder.filter(|_| !loose).and_then(|folder| in_path(typed, &folder(), &name)))?,
+                Term::Fuzzy(letters, typed) => fuzzy(letters, typed, name, loose).or_else(|| file.folder.filter(|_| !loose).and_then(|folder| in_path(typed, &folder(), name)))?,
                 Term::Prefix(start) => name.starts_with(start.as_str()).then_some(200)?,
                 Term::Without(part) => (!name.contains(part.as_str())).then_some(0)?,
                 Term::Is(kind) => {
@@ -200,20 +212,48 @@ fn in_path(typed: &str, folder: &str, name: &str) -> Option<i32> {
 /// scattered through it in that order. Runs of adjacent
 /// letters and matches at the start of the name or of a word count for more,
 /// so that the closest names come first.
-fn fuzzy(letters: &[char], name: &str, loose: bool) -> Option<i32> {
-    let name: Vec<char> = name.chars().collect();
-    let word_start = |at: usize| at == 0 || !name[at - 1].is_alphanumeric();
-
-    // The letters together, as typed, beat any scattered match.
-    let together = name.windows(letters.len()).position(|window| window == letters);
-    if let Some(at) = together {
-        let place = if at == 0 { 60 } else if word_start(at) { 30 } else { 0 };
-        return Some(100 + place + 10 * letters.len() as i32);
+fn fuzzy(letters: &[char], typed: &str, name: &str, loose: bool) -> Option<i32> {
+    // Fast zero-allocation SIMD substring & byte scan for ASCII strings.
+    if name.is_ascii() && typed.is_ascii() {
+        let h = name.as_bytes();
+        let n = typed.as_bytes();
+        let word_start = |at: usize| at == 0 || !h[at - 1].is_ascii_alphanumeric();
+        if let Some(at) = memchr::memmem::find(h, n) {
+            let place = if at == 0 { 60 } else if word_start(at) { 30 } else { 0 };
+            return Some(100 + place + 10 * n.len() as i32);
+        }
+        if !loose {
+            return None;
+        }
+        let (mut score, mut wanted, mut previous) = (0, 0, None);
+        for (at, &b) in h.iter().enumerate() {
+            if wanted < n.len() && b == n[wanted] {
+                score += 10;
+                if previous == Some(at.wrapping_sub(1)) {
+                    score += 15;
+                }
+                if word_start(at) {
+                    score += 10;
+                }
+                previous = Some(at);
+                wanted += 1;
+            }
+        }
+        return (wanted == n.len()).then_some(score);
     }
 
+    // Non-ASCII fallback: check contiguous substring directly on UTF-8 bytes
+    // before falling back to `Vec<char>` for loose matching.
+    if let Some(byte_at) = name.find(typed) {
+        let word_start = byte_at == 0 || !name[..byte_at].chars().next_back().is_some_and(char::is_alphanumeric);
+        let place = if byte_at == 0 { 60 } else if word_start { 30 } else { 0 };
+        return Some(100 + place + 10 * letters.len() as i32);
+    }
     if !loose {
         return None;
     }
+    let name: Vec<char> = name.chars().collect();
+    let word_start = |at: usize| at == 0 || !name[at - 1].is_alphanumeric();
     let (mut score, mut wanted, mut previous) = (0, 0, None);
     for (at, letter) in name.iter().enumerate() {
         if wanted < letters.len() && *letter == letters[wanted] {

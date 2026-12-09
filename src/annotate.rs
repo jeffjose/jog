@@ -1668,14 +1668,27 @@ pub fn stamp(pixels: &mut [u32], width: usize, clip: [i32; 4], picture: &(i32, i
 /// covers, from how far each pixel's middle is from its edge, in pixels.
 fn coverage(area: [i32; 4], distance: impl Fn(f32, f32) -> f32 + Sync) -> Vec<u8> {
     let w = (area[2] - area[0]) as usize;
-    let mut mask = vec![0u8; w * (area[3] - area[1]) as usize];
-    mask.par_chunks_mut(w.max(1)).enumerate().for_each(|(row, line)| {
+    let h = (area[3] - area[1]) as usize;
+    let len = w * h;
+    if len == 0 {
+        return Vec::new();
+    }
+    let mut mask = Vec::with_capacity(len);
+    let spare = &mut mask.spare_capacity_mut()[..len];
+    let fill_row = |(row, line): (usize, &mut [std::mem::MaybeUninit<u8>])| {
         let sy = (area[1] + row as i32) as f32 + 0.5;
         for (column, cover) in line.iter_mut().enumerate() {
             let sx = (area[0] + column as i32) as f32 + 0.5;
-            *cover = ((0.5 - distance(sx, sy)).clamp(0.0, 1.0) * 255.0) as u8;
+            cover.write(((0.5 - distance(sx, sy)).clamp(0.0, 1.0) * 255.0) as u8);
         }
-    });
+    };
+    if len >= 32_768 {
+        spare.par_chunks_exact_mut(w).enumerate().for_each(fill_row);
+    } else {
+        spare.chunks_exact_mut(w).enumerate().for_each(fill_row);
+    }
+    // SAFETY: Every byte in `0..len` was written above.
+    unsafe { mask.set_len(len) };
     mask
 }
 
@@ -1798,14 +1811,16 @@ fn fill_from_around(pixels: &mut [u32], width: usize, clip: [i32; 4], inside: [i
     // is taken to be the letter. A rim that changes slowly, as a gradient
     // does, is far spread and keeps all of its own.
     let mut rim: Vec<[f32; 3]> = [&west, &east, &north, &south].into_iter().flatten().flatten().copied().collect();
+    let mid_idx = rim.len() / 2;
     let middle: [f32; 3] = std::array::from_fn(|c| {
-        rim.sort_by(|a, b| a[c].total_cmp(&b[c]));
-        rim[rim.len() / 2][c]
+        let (_, med, _) = rim.select_nth_unstable_by(mid_idx, |a, b| a[c].total_cmp(&b[c]));
+        med[c]
     });
     let far = |p: &[f32; 3]| (0..3).map(|c| (p[c] - middle[c]).abs()).fold(0.0, f32::max);
     let mut spread: Vec<f32> = rim.iter().map(far).collect();
-    spread.sort_by(f32::total_cmp);
-    let limit = spread[spread.len() / 2] * 4.0 + 12.0;
+    let spread_mid = spread.len() / 2;
+    let (_, med_spread, _) = spread.select_nth_unstable_by(spread_mid, f32::total_cmp);
+    let limit = *med_spread * 4.0 + 12.0;
     for side in [&mut west, &mut east, &mut north, &mut south].into_iter().flatten() {
         for p in side.iter_mut() {
             if far(p) > limit {
@@ -1813,24 +1828,48 @@ fn fill_from_around(pixels: &mut [u32], width: usize, clip: [i32; 4], inside: [i
             }
         }
     }
-    for y in area[1]..area[3] {
-        let j = (y - area[1]) as usize;
-        for x in area[0]..area[2] {
-            let i = (x - area[0]) as usize;
+    // Precompute inverse-square weights along X and Y outside the 2D loop.
+    let aw = (area[2] - area[0]) as usize;
+    let ah = (area[3] - area[1]) as usize;
+    let wx: Vec<f32> = (0..aw).map(|i| { let d = (area[0] + i as i32 - l + 1) as f32; 1.0 / (d * d) }).collect();
+    let ex: Vec<f32> = (0..aw).map(|i| { let d = (r - (area[0] + i as i32)) as f32; 1.0 / (d * d) }).collect();
+    let ny: Vec<f32> = (0..ah).map(|j| { let d = (area[1] + j as i32 - t + 1) as f32; 1.0 / (d * d) }).collect();
+    let sy_w: Vec<f32> = (0..ah).map(|j| { let d = (b - (area[1] + j as i32)) as f32; 1.0 / (d * d) }).collect();
+    for j in 0..ah {
+        let y = area[1] + j as i32;
+        let wn = ny[j];
+        let ws = sy_w[j];
+        let w_col = west.as_ref().map(|s| s[j]);
+        let e_col = east.as_ref().map(|s| s[j]);
+        let row = &mut pixels[y as usize * width + area[0] as usize..y as usize * width + area[2] as usize];
+        for i in 0..aw {
             let mut sum = [0.0f32; 3];
-            let mut weight = 0.0;
-            let sides = [(&west, j, x - l + 1), (&east, j, r - x), (&north, i, y - t + 1), (&south, i, b - y)];
-            for (side, k, distance) in sides {
-                if let Some(side) = side {
-                    let w = 1.0 / (distance as f32 * distance as f32);
-                    for c in 0..3 {
-                        sum[c] += side[k][c] * w;
-                    }
-                    weight += w;
-                }
+            let mut weight = 0.0f32;
+            if let Some(c) = w_col {
+                let wv = wx[i];
+                sum[0] += c[0] * wv; sum[1] += c[1] * wv; sum[2] += c[2] * wv;
+                weight += wv;
             }
-            let [red, green, blue] = sum.map(|v| (v / weight).round().clamp(0.0, 255.0) as u32);
-            pixels[y as usize * width + x as usize] = red << 16 | green << 8 | blue;
+            if let Some(c) = e_col {
+                let wv = ex[i];
+                sum[0] += c[0] * wv; sum[1] += c[1] * wv; sum[2] += c[2] * wv;
+                weight += wv;
+            }
+            if let Some(ref s) = north {
+                let c = s[i];
+                sum[0] += c[0] * wn; sum[1] += c[1] * wn; sum[2] += c[2] * wn;
+                weight += wn;
+            }
+            if let Some(ref s) = south {
+                let c = s[i];
+                sum[0] += c[0] * ws; sum[1] += c[1] * ws; sum[2] += c[2] * ws;
+                weight += ws;
+            }
+            let inv = 1.0 / weight;
+            let red = (sum[0] * inv).round().clamp(0.0, 255.0) as u32;
+            let green = (sum[1] * inv).round().clamp(0.0, 255.0) as u32;
+            let blue = (sum[2] * inv).round().clamp(0.0, 255.0) as u32;
+            row[i] = red << 16 | green << 8 | blue;
         }
     }
 }
@@ -1838,12 +1877,15 @@ fn fill_from_around(pixels: &mut [u32], width: usize, clip: [i32; 4], inside: [i
 /// Darkens everything in `clip` outside the rectangles of `lit`, each with
 /// corners as round as it says.
 fn spotlight(pixels: &mut [u32], width: usize, place: Place, clip: [i32; 4], lit: &[([f32; 4], f32)]) {
-    let screen: Vec<([f32; 4], f32)> = lit
+    // Precompute center, half-size, and clamped radius once per box.
+    let screen: Vec<(f32, f32, f32, f32, f32)> = lit
         .iter()
         .map(|([l, t, r, b], radius)| {
             let (sl, st) = place.to_screen((*l, *t));
             let (sr, sb) = place.to_screen((*r, *b));
-            ([sl, st, sr, sb], radius * place.scale)
+            let (hw, hh) = ((sr - sl) * 0.5, (sb - st) * 0.5);
+            let rad = (radius * place.scale).min(hw).min(hh).max(0.0);
+            ((sl + sr) * 0.5, (st + sb) * 0.5, hw, hh, rad)
         })
         .collect();
     let rows = pixels.par_chunks_mut(width).enumerate().skip(clip[1] as usize).take((clip[3] - clip[1]) as usize);
@@ -1851,13 +1893,13 @@ fn spotlight(pixels: &mut [u32], width: usize, place: Place, clip: [i32; 4], lit
         let sy = y as f32 + 0.5;
         for x in clip[0]..clip[2] {
             let sx = x as f32 + 0.5;
-            let inside = screen
-                .iter()
-                .map(|([l, t, r, b], radius)| {
-                    let (hw, hh) = ((r - l) / 2.0, (b - t) / 2.0);
-                    round_box(sx - (l + r) / 2.0, sy - (t + b) / 2.0, hw, hh, radius.min(hw).min(hh).max(0.0))
-                })
-                .fold(f32::MAX, f32::min);
+            let mut inside = f32::MAX;
+            for &(cx, cy, hw, hh, rad) in &screen {
+                let d = round_box(sx - cx, sy - cy, hw, hh, rad);
+                if d < inside {
+                    inside = d;
+                }
+            }
             let dark = (0.5 + inside).clamp(0.0, 1.0);
             if dark > 0.0 {
                 let pixel = &mut row[x as usize];
@@ -1867,8 +1909,10 @@ fn spotlight(pixels: &mut [u32], width: usize, place: Place, clip: [i32; 4], lit
     });
 }
 
+#[inline(always)]
 fn dist(a: Point, b: Point) -> f32 {
-    (a.0 - b.0).hypot(a.1 - b.1)
+    let (dx, dy) = (a.0 - b.0, a.1 - b.1);
+    (dx * dx + dy * dy).sqrt()
 }
 
 /// `p` turned by `by` radians, clockwise on screen, about `about`.
@@ -1888,16 +1932,21 @@ pub fn segment(p: Point, a: Point, b: Point) -> f32 {
 
 /// How far a point is from a rectangle `hw` by `hh` either side of the
 /// middle with corners of `radius`, negative inside.
+#[inline(always)]
 fn round_box(x: f32, y: f32, hw: f32, hh: f32, radius: f32) -> f32 {
     let (qx, qy) = (x.abs() - hw + radius, y.abs() - hh + radius);
-    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius
+    let (ax, ay) = (qx.max(0.0), qy.max(0.0));
+    (ax * ax + ay * ay).sqrt() + qx.max(qy).min(0.0) - radius
 }
 
 /// Near enough how far a point is from an ellipse, negative inside.
+#[inline(always)]
 pub fn ellipse(x: f32, y: f32, a: f32, b: f32) -> f32 {
     let (a, b) = (a.max(0.5), b.max(0.5));
-    let k0 = (x / a).hypot(y / b);
-    let k1 = (x / (a * a)).hypot(y / (b * b));
+    let (xa, yb) = (x / a, y / b);
+    let k0 = (xa * xa + yb * yb).sqrt();
+    let (xa2, yb2) = (xa / a, yb / b);
+    let k1 = (xa2 * xa2 + yb2 * yb2).sqrt();
     if k1 == 0.0 { -a.min(b) } else { k0 * (k0 - 1.0) / k1 }
 }
 

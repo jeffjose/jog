@@ -40,7 +40,7 @@ impl App {
                     // Whether the window still shows what was last handed
                     // it, and so only what differs need be told of; not
                     // when the whole picture was just painted afresh.
-                    let kept = ours && buffer.age() == 1 && self.presented.len() == buffer.len() && !self.repainted.take();
+                    let kept = ours && buffer.age() == 1 && self.presented_valid && self.presented.len() == buffer.len() && !self.repainted.take();
                     // Something is still on its way somewhere: draw again soon.
                     let moving = self.animating.take();
                     if moving {
@@ -59,6 +59,7 @@ impl App {
                         true => Some(ui::changed(&buffer, &mut self.presented, size.width as usize, only.as_deref())),
                         false => {
                             ui::copy_all(&mut self.presented, &buffer);
+                            self.presented_valid = true;
                             None
                         }
                     };
@@ -1139,8 +1140,10 @@ impl App {
         // The plain thumbnails go down first, all in one pass over the
         // rows of the window on every core; the cells with more to them
         // are drawn over that one by one.
+        let positions: Vec<usize> = self.grid_shown(&layout).collect();
+        let thumbs = self.loader.thumbs_batch(positions.iter().map(|&pos| self.list[pos]));
         let shown: Vec<(usize, usize, Option<Arc<Frame>>)> =
-            self.grid_shown(&layout).map(|pos| (pos, self.list[pos], self.loader.thumb(self.list[pos]))).collect();
+            positions.into_iter().zip(thumbs).map(|(pos, thumb)| (pos, self.list[pos], thumb)).collect();
         let plain = |pos: usize, id: usize| {
             let trailer = self.trailer.as_ref().is_some_and(|trailer| trailer.id == id && pos == grid.cursor && trailer.frame.as_ref().is_some_and(|frame| !frame.pixels.is_empty()));
             let live = self.pip_live.is_some() && self.pip && self.pip_in_cell && pos == self.pos;
