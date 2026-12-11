@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard};
 
 use image::RgbImage;
 
@@ -74,6 +75,7 @@ fn video_shown(drawn: &RgbImage) -> bool {
 
 #[test]
 fn a_crash_in_the_gpu_decoder_is_survived_and_the_video_played_on_the_cpu() {
+    let _alone = alone();
     if !display() || !libmpv() {
         return;
     }
@@ -88,6 +90,7 @@ fn a_crash_in_the_gpu_decoder_is_survived_and_the_video_played_on_the_cpu() {
 
 #[test]
 fn drawing_never_waits_on_the_player() {
+    let _alone = alone();
     if !display() || !libmpv() {
         return;
     }
@@ -97,7 +100,7 @@ fn drawing_never_waits_on_the_player() {
     std::fs::create_dir_all(dir.join("state")).unwrap();
     std::fs::write(dir.join("state/panels"), "inspector=pinned\ninspect-tab=Tracks\n").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_jog"))
-        .args(["--no-animations", "--no-positions", "-w", "640x400"])
+        .args(["--no-hwdec", "--no-gpu-video", "--no-animations", "--no-positions", "-w", "640x400"])
         .arg(dir.join("videos"))
         .env("JOG_CONFIG", "/dev/null")
         .env("JOG_STATE", dir.join("state"))
@@ -114,6 +117,7 @@ fn drawing_never_waits_on_the_player() {
 
 #[test]
 fn a_video_that_crashes_every_decoder_is_left_as_not_playable() {
+    let _alone = alone();
     if !display() || !libmpv() {
         return;
     }
@@ -135,6 +139,7 @@ fn picture_width(drawn: &RgbImage) -> u32 {
 
 #[test]
 fn a_video_zooms_with_plus_and_minus_and_ctrl_with_the_wheel() {
+    let _alone = alone();
     if !display() || !libmpv() {
         return;
     }
@@ -153,7 +158,7 @@ fn a_video_zooms_with_plus_and_minus_and_ctrl_with_the_wheel() {
     let width = |name: &str, keys: &str| {
         let out = dir.join(format!("{name}.ppm"));
         let output = Command::new(env!("CARGO_BIN_EXE_jog"))
-            .args(["--no-animations", "--no-positions", "-w", "640x400"])
+            .args(["--no-hwdec", "--no-gpu-video", "--no-animations", "--no-positions", "-w", "640x400"])
             .arg(dir.join("videos"))
             .env("JOG_CONFIG", "/dev/null")
             .env("JOG_STATE", dir.join(format!("state-{name}")))
@@ -199,7 +204,7 @@ fn two_videos(name: &str) -> Option<PathBuf> {
 /// What jog says with `--debug` as it plays the keys on the two videos.
 fn said_playing(dir: &Path, keys: &str, wait_ms: u32) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_jog"))
-        .args(["--debug", "--no-animations", "--no-positions", "-w", "640x400"])
+        .args(["--no-hwdec", "--no-gpu-video", "--debug", "--no-animations", "--no-positions", "-w", "640x400"])
         .arg(dir.join("videos"))
         .env("JOG_CONFIG", "/dev/null")
         .env("JOG_STATE", dir.join(format!("state-{}", keys.len())))
@@ -214,6 +219,7 @@ fn said_playing(dir: &Path, keys: &str, wait_ms: u32) -> String {
 
 #[test]
 fn the_next_video_is_paused_only_when_the_user_paused() {
+    let _alone = alone();
     if !display() || !libmpv() {
         return;
     }
@@ -256,7 +262,7 @@ fn bar_video(name: &str) -> Option<PathBuf> {
 fn bar_shot(dir: &Path, file: &Path, keys: &str) -> RgbImage {
     let out = dir.join(format!("shot-{}.ppm", keys.len()));
     let output = Command::new(env!("CARGO_BIN_EXE_jog"))
-        .args(["--no-animations", "--no-positions", "-w", "640x400"])
+        .args(["--no-hwdec", "--no-gpu-video", "--no-animations", "--no-positions", "-w", "640x400"])
         .arg(file)
         .current_dir(dir)
         .env("JOG_CONFIG", "/dev/null")
@@ -281,6 +287,7 @@ fn bottom_differs(a: &RgbImage, b: &RgbImage) -> f64 {
 
 #[test]
 fn the_seek_bar_comes_up_at_the_bottom_and_not_elsewhere() {
+    let _alone = alone();
     if !display() || !libmpv() {
         return;
     }
@@ -299,6 +306,7 @@ fn the_seek_bar_comes_up_at_the_bottom_and_not_elsewhere() {
 
 #[test]
 fn the_seek_bar_follows_the_window_to_a_new_size() {
+    let _alone = alone();
     if !display() || !libmpv() {
         return;
     }
@@ -315,6 +323,7 @@ fn the_seek_bar_follows_the_window_to_a_new_size() {
 
 #[test]
 fn the_bar_keeps_its_track_buttons_when_a_track_is_changed_while_paused() {
+    let _alone = alone();
     if !display() || !libmpv() {
         return;
     }
@@ -345,6 +354,7 @@ fn the_bar_keeps_its_track_buttons_when_a_track_is_changed_while_paused() {
 
 #[test]
 fn a_track_picked_from_the_bar_is_played_and_kept_for_next_time() {
+    let _alone = alone();
     if !display() || !libmpv() {
         return;
     }
@@ -365,7 +375,7 @@ fn a_track_picked_from_the_bar_is_played_and_kept_for_next_time() {
     }
     let run = |keys: &str| {
         let output = Command::new(env!("CARGO_BIN_EXE_jog"))
-            .args(["--no-animations", "-w", "1600x1000"])
+            .args(["--no-hwdec", "--no-gpu-video", "--no-animations", "-w", "1600x1000"])
             .arg(dir.join("videos"))
             .env("JOG_CONFIG", "/dev/null")
             .env("JOG_STATE", dir.join("state"))
@@ -384,4 +394,15 @@ fn a_track_picked_from_the_bar_is_played_and_kept_for_next_time() {
     // Opened again on it: the next track from there is the first.
     assert_eq!(run("J"), "1", "opened again, the video plays the track kept");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Each test here starts players, and the crash tests kill theirs on
+/// purpose: side by side, as cargo runs tests, that was seven to nine
+/// players opening the GPU decoder at once, aborting and exiting, which
+/// the NVIDIA driver did not take well. One at a time, and those not
+/// about the GPU decoder keep off the GPU altogether.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn alone() -> MutexGuard<'static, ()> {
+    ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
