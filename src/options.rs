@@ -61,7 +61,8 @@ pub const TOPICS: &[(&str, &str, &str)] = &[
                              jog --filter 'beach #video | sunset'
       --edit                 open the first picture in Edit (e), to draw on,
                              crop and save; for a video, nothing
-      --compare              open in Compare: jog --compare a.png b.png
+  -c, --compare [MODE]       open in Compare: jog a.png b.png -c; MODE is swipe
+                             (the usual), side, flicker, onion or diff
       --watch                add files as they appear in the directories, and
                              drop those that go (W turns it on and off)"),
     ("sessions", "Sessions", "
@@ -109,8 +110,9 @@ pub const TOPICS: &[(&str, &str, &str)] = &[
                              the picture first, compared and scored; it opens
                              on the format chosen last
   File > Convert to ...      in one click; a video's progress toast has Cancel
-  v                          Compare: two pictures, one over the other; d shows where
-                             they differ, bright on black"),
+  v                          Compare: two pictures swiped, side by side, flickered,
+                             faded or differenced, with the numbers; u hides all
+                             but the pictures"),
     ("video", "Videos", "
 Videos (mp4, mkv, webm and so on; needs libmpv) play in place, picking up
 where they were left unless --no-positions is given.
@@ -323,6 +325,46 @@ pub fn help(topic: Option<&str>) -> Option<String> {
     }
 }
 
+/// How Compare sets the two pictures against each other.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum CompareMode {
+    /// One over the other, a divider between that follows the pointer.
+    #[default]
+    Swipe,
+    Side,
+    /// One in place of the other and back: the eye catches what changes.
+    Flicker,
+    /// The second faded over the first.
+    Onion,
+    /// Where they differ, bright on black.
+    Difference,
+}
+
+impl CompareMode {
+    pub const ALL: [CompareMode; 5] = [CompareMode::Swipe, CompareMode::Side, CompareMode::Flicker, CompareMode::Onion, CompareMode::Difference];
+
+    pub fn parse(word: &str) -> Option<CompareMode> {
+        Some(match word.to_ascii_lowercase().as_str() {
+            "swipe" | "split" => CompareMode::Swipe,
+            "side" | "side-by-side" | "sbs" => CompareMode::Side,
+            "flicker" | "blink" => CompareMode::Flicker,
+            "onion" | "fade" => CompareMode::Onion,
+            "diff" | "difference" | "delta" => CompareMode::Difference,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            CompareMode::Swipe => "Swipe",
+            CompareMode::Side => "Side by side",
+            CompareMode::Flicker => "Flicker",
+            CompareMode::Onion => "Onion skin",
+            CompareMode::Difference => "Difference",
+        }
+    }
+}
+
 /// How subtitles are set off from the picture behind them.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum SubtitleStyle {
@@ -422,8 +464,8 @@ pub struct Options {
     pub watch: bool,
     /// Whether the first picture opens in Edit.
     pub edit: bool,
-    /// Whether jog opens in Compare.
-    pub compare: bool,
+    /// Whether jog opens in Compare, and how.
+    pub compare: Option<CompareMode>,
     /// What to narrow the list to from the start, as typed in the find box.
     pub filter: Option<String>,
     /// What coming back to what was opened does, if it was said.
@@ -620,6 +662,7 @@ fn short_flag(flag: char) -> Option<&'static str> {
         'q' => "quiet",
         'h' => "help",
         'v' => "version",
+        'c' => "compare",
         _ => return None,
     })
 }
@@ -705,7 +748,7 @@ fn parse_with(
         gpu_video: true,
         watch: false,
         edit: false,
-        compare: false,
+        compare: None,
         filter: None,
         start: None,
         workspaces: Vec::new(),
@@ -771,6 +814,17 @@ fn parse_with(
                     Some(size) => apply(&mut options, &mut fullscreen, "window-size", &mut || Ok(size.clone()))?,
                     None => apply(&mut options, &mut fullscreen, "window", &mut || Ok(String::new()))?,
                 }
+                continue;
+            }
+            // A mode after it, if one is attached or the next word is one
+            // and no file of that name: jog a.png b.png -c diff.
+            if name == "compare" {
+                let is_mode = |text: &str| CompareMode::parse(text).is_some() && !std::path::Path::new(text).exists();
+                let word = attached.clone().or_else(|| args.next_if(|next| next.to_str().is_some_and(is_mode)).and_then(|next| next.into_string().ok()));
+                options.compare = Some(match word {
+                    Some(word) => CompareMode::parse(&word).ok_or_else(|| format!("--compare: no mode '{word}' (swipe, side, flicker, onion or diff)"))?,
+                    None => CompareMode::Swipe,
+                });
                 continue;
             }
             let mut value = || -> Result<String, String> {
@@ -958,7 +1012,6 @@ fn apply(
             options.info_filters.push(value()?);
         }
         "watch" => options.watch = true,
-        "compare" => options.compare = true,
         "edit" => options.edit = true,
         "positions" => options.resume = true,
         "no-positions" => options.resume = false,
@@ -1157,6 +1210,19 @@ mod tests {
 
     fn parse_args(args: &[&str]) -> Result<Options, String> {
         parse_config("", args)
+    }
+
+    #[test]
+    fn compare_takes_a_mode_after_it_or_none() {
+        let mode = |args: &[&str]| parse_args(args).unwrap().compare;
+        assert_eq!(mode(&["a.png", "b.png"]), None);
+        assert_eq!(mode(&["a.png", "b.png", "-c"]), Some(CompareMode::Swipe));
+        assert_eq!(mode(&["a.png", "b.png", "-c", "diff"]), Some(CompareMode::Difference));
+        assert_eq!(mode(&["--compare=flicker", "a.png", "b.png"]), Some(CompareMode::Flicker));
+        // A word that is no mode is a file.
+        let options = parse_args(&["-c", "a.png", "b.png"]).unwrap();
+        assert_eq!((options.compare, options.paths.len()), (Some(CompareMode::Swipe), 2));
+        assert!(parse_args(&["--compare=sideways", "a.png"]).is_err());
     }
 
     #[test]

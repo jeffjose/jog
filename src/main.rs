@@ -303,8 +303,8 @@ fn main() -> ExitCode {
     if edit {
         app.edit_on_open();
     }
-    // --compare: the two pictures, side by side from the first frame.
-    if compare && !app.compare_on_open() {
+    // --compare: the two pictures, compared from the first frame.
+    if compare.is_some_and(|mode| !app.compare_on_open(mode)) {
         eprintln!("jog: --compare takes two pictures");
         return ExitCode::FAILURE;
     }

@@ -302,10 +302,16 @@ pub enum Event {
     /// they are, and how long they took.
     BackFrames(u64, VecDeque<(f64, Vec<u32>)>, Duration),
     /// Two pictures to compare, decoded; and how near the second is.
-    CompareLoaded(u64, Result<[Arc<image::RgbImage>; 2], String>),
+    CompareLoaded(u64, Result<[Arc<Frame>; 2], String>),
     CompareScore(u64, Option<f64>),
-    /// Where two pictures of a size differ, as a picture of its own.
-    CompareDelta(u64, compare::Delta),
+    /// What the two files are: format, quality, size on disk.
+    CompareFacts(u64, Box<[compare::Facts; 2]>),
+    /// How two pictures of a size differ: the numbers.
+    CompareStats(u64, Arc<compare::Stats>),
+    /// Where they differ, as a picture of its own, made as asked.
+    CompareDifference(u64, (u32, bool), Arc<Frame>),
+    /// The picture of the difference saved, or not.
+    CompareSaved(Result<String, String>),
     /// What a file was found to be made of, for the inspector.
     Inspected(usize, Result<inspect::Inspection, String>),
     /// The file Inspect's Compare tab sets beside the one on view, read.
@@ -3865,6 +3871,9 @@ impl App {
         if let (Some(editor), Key::Named(NamedKey::Space)) = (&mut self.editor, &key) {
             return editor.let_go_of_space();
         }
+        if self.compare.is_some() {
+            return self.compare_key_up(&key);
+        }
         match key {
             Key::Named(NamedKey::Space) => self.end_hold(true),
             // Shift may be let go first, so either letter ends it.
@@ -4454,7 +4463,10 @@ impl App {
             Event::BackFrames(ticket, frames, took) => self.back_frames(ticket, frames, took),
             Event::CompareLoaded(ticket, images) => self.compare_loaded(ticket, images),
             Event::CompareScore(ticket, score) => self.compare_score(ticket, score),
-            Event::CompareDelta(ticket, delta) => self.compare_delta(ticket, delta),
+            Event::CompareFacts(ticket, facts) => self.compare_facts(ticket, *facts),
+            Event::CompareStats(ticket, stats) => self.compare_stats(ticket, stats),
+            Event::CompareDifference(ticket, look, image) => self.compare_difference(ticket, look, image),
+            Event::CompareSaved(said) => self.compare_saved(said),
             Event::Inspected(id, found) => self.inspected(id, found),
             Event::Compared(id, found) => self.compared(id, found),
             Event::TracksWritten(result, replaced, job) => self.tracks_written(result, replaced, job),

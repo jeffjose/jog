@@ -171,6 +171,9 @@ impl App {
         }
         // Over the Convert panel the pointer moves the divider and lights
         // up what it is on; nothing behind the panel sees it.
+        if self.compare.is_some() {
+            return self.compare_motion(x, y);
+        }
         if self.convert_panel.is_some() || self.video_panel.is_some() || self.compare.is_some() {
             return self.redraw();
         }
@@ -526,8 +529,10 @@ impl App {
             return;
         }
         if self.compare.is_some() {
-            if button == MouseButton::Left && pressed {
-                self.compare_click(x, y);
+            match (button, pressed) {
+                (MouseButton::Left, true) => self.compare_press(x, y),
+                (MouseButton::Left, false) => self.compare_release(x, y),
+                _ => {}
             }
             return;
         }

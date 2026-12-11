@@ -1,88 +1,490 @@
-//! Two pictures compared: one over the other, the divider between them
-//! following the pointer, zoomed and moved about together, and how near
-//! the second is to the first, by SSIMULACRA2, when they are of a size.
-//! The two marked, or the one marked and the one on view.
+//! Two pictures compared, five ways: a swipe between them, side by side,
+//! flickering one for the other, one faded over the other, and where they
+//! differ. Beside them the numbers: SSIMULACRA2, PSNR, how much changed
+//! and by how much, where most, and what each file is. `u` takes all of
+//! that away and leaves the pictures alone, still to be swiped, held and
+//! flickered. The two marked, the one marked and the one on view, or the
+//! only two listed.
+
+use std::cell::RefCell;
 
 use image::RgbImage;
 use winit::keyboard::{Key, NamedKey};
 
-use super::convert_panel::{cut, draw_region, in_rect, shown_region, verdict, ZOOMS};
+use super::convert_panel::{in_rect, shown_region, verdict, ZOOMS};
+use super::devtools::{section_head, HEAD_COLOR, WELL};
 use super::*;
+pub use crate::options::CompareMode as Mode;
 
-/// Where two pictures of a size differ: black where they agree, brighter
-/// the more they differ, scaled so that the larger differences show
-/// whatever their size. With how much of the picture differs at all, and
-/// by how much at most, out of 255.
-#[derive(Clone, Debug)]
-pub struct Delta {
-    pub image: Arc<RgbImage>,
-    pub changed: f64,
-    pub most: u8,
-}
+/// The second's color, beside the accent the first has.
+const SECOND_COLOR: u32 = 0xF76B15;
+/// Hotspots, drawn over the pictures.
+const HOT_COLOR: u32 = 0xFFD166;
+/// The ground behind the pictures.
+const STAGE_COLOR: u32 = 0x0C0C0C;
+/// How long each of the two stays up when they flicker, to choose from.
+const SPEEDS: [u64; 3] = [250, 500, 1000];
+/// How much a difference is made larger, to choose from.
+const AMPS: [u32; 4] = [1, 4, 8, 16];
+/// The pixels' differences, out of 255, as the chart groups them.
+pub const BUCKETS: [&str; 8] = ["0", "1–2", "3–4", "5–8", "9–16", "17–32", "33–64", "65+"];
 
-impl Delta {
-    /// The difference of two pictures of a size: of each pixel, the most
-    /// any of its channels differs.
-    fn of(a: &RgbImage, b: &RgbImage) -> Delta {
-        use rayon::prelude::*;
-        let (w, h) = a.dimensions();
-        let raw: Vec<u8> = a.as_raw().par_chunks(3).zip(b.as_raw().par_chunks(3)).map(|(p, q)| (0..3).map(|c| p[c].abs_diff(q[c])).max().unwrap_or(0)).collect();
-        let mut counts = [0u64; 256];
-        for value in &raw {
-            counts[*value as usize] += 1;
-        }
-        let total = raw.len().max(1) as u64;
-        // Differences of a step or two are noise in the encoding of most
-        // pictures; more than that is a change.
-        let changed = counts[3..].iter().sum::<u64>() as f64 / total as f64;
-        let most = counts.iter().rposition(|count| *count > 0).unwrap_or(0) as u8;
-        // The brightest is the 99.9th centile, so one stray pixel does not
-        // leave the rest too dark to see.
-        let mut seen = 0;
-        let top = (0..256).rev().find(|value| {
-            seen += counts[*value];
-            seen * 1000 > total
-        });
-        let top = top.unwrap_or(1).max(4) as u32;
-        let pixels: Vec<u8> = raw.par_iter().flat_map_iter(|value| {
-            let level = (u32::from(*value) * 255 / top).min(255) as u8;
-            [level; 3]
-        }).collect();
-        let image = RgbImage::from_raw(w, h, pixels).unwrap_or_else(|| RgbImage::new(w, h));
-        Delta { image: Arc::new(image), changed, most }
+fn bucket(value: u8) -> usize {
+    match value {
+        0 => 0,
+        1..=2 => 1,
+        3..=4 => 2,
+        5..=8 => 3,
+        9..=16 => 4,
+        17..=32 => 5,
+        33..=64 => 6,
+        _ => 7,
     }
 }
 
-/// How long each of the two stays up when they flicker.
-const FLICKER: Duration = Duration::from_millis(600);
+/// How two pictures of a size differ, worked out once they are read.
+pub struct Stats {
+    /// Of each pixel, the most any of its channels differs.
+    raw: Arc<Vec<u8>>,
+    size: (u32, u32),
+    /// The share of pixels that differ by more than 2 of 255: less is
+    /// noise in the encoding of most pictures.
+    pub changed: f64,
+    pub most: u8,
+    /// Over all three channels; infinite when they are the same.
+    pub psnr: f64,
+    /// The mean difference of red, green and blue, out of 255.
+    pub mean: [f64; 3],
+    /// The share of pixels in each of `BUCKETS`.
+    pub hist: [f64; 8],
+    /// The parts that differ most, most first.
+    pub hots: Vec<Hot>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Hot {
+    /// In the first picture's pixels: left, top, width, height.
+    pub rect: [u32; 4],
+    pub mean: f64,
+    pub name: String,
+    /// Its middle, in the first picture's pixels.
+    pub at: (u32, u32),
+}
+
+impl Stats {
+    pub fn of(a: &RgbImage, b: &RgbImage) -> Stats {
+        use rayon::prelude::*;
+        let (w, h) = a.dimensions();
+        let stride = w as usize * 3;
+        let rows: Vec<(Vec<u8>, u64, [u64; 3])> = a
+            .as_raw()
+            .par_chunks(stride.max(1))
+            .zip(b.as_raw().par_chunks(stride.max(1)))
+            .map(|(p, q)| {
+                let mut raw = Vec::with_capacity(w as usize);
+                let (mut squares, mut sums) = (0u64, [0u64; 3]);
+                for (p, q) in p.chunks_exact(3).zip(q.chunks_exact(3)) {
+                    let mut most = 0u8;
+                    for c in 0..3 {
+                        let d = p[c].abs_diff(q[c]);
+                        sums[c] += u64::from(d);
+                        squares += u64::from(d) * u64::from(d);
+                        most = most.max(d);
+                    }
+                    raw.push(most);
+                }
+                (raw, squares, sums)
+            })
+            .collect();
+        let total = (u64::from(w) * u64::from(h)).max(1);
+        let squares: u64 = rows.iter().map(|(_, s, _)| s).sum();
+        let mut sums = [0u64; 3];
+        for (_, _, s) in &rows {
+            for c in 0..3 {
+                sums[c] += s[c];
+            }
+        }
+        let raw: Vec<u8> = rows.into_iter().flat_map(|(raw, ..)| raw).collect();
+        let mut counts = [0u64; 8];
+        let mut most = 0u8;
+        for value in &raw {
+            counts[bucket(*value)] += 1;
+            most = most.max(*value);
+        }
+        let mse = squares as f64 / (total * 3) as f64;
+        let psnr = if mse == 0.0 { f64::INFINITY } else { 10.0 * (255.0 * 255.0 / mse).log10() };
+        let changed = counts[2..].iter().sum::<u64>() as f64 / total as f64;
+        let hist = counts.map(|count| count as f64 / total as f64);
+        let mean = sums.map(|sum| sum as f64 / total as f64);
+        let hots = hotspots(&raw, (w, h));
+        Stats { raw: Arc::new(raw), size: (w, h), changed, most, psnr, mean, hist, hots }
+    }
+}
+
+/// The three parts of a grid over the picture whose pixels differ most on
+/// average, any that differ at all.
+fn hotspots(raw: &[u8], (w, h): (u32, u32)) -> Vec<Hot> {
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let cols = 8u32;
+    let rows = ((f64::from(cols) * f64::from(h) / f64::from(w)).round() as u32).clamp(1, 16);
+    let mut sums = vec![0u64; (cols * rows) as usize];
+    for (y, line) in raw.chunks_exact(w as usize).enumerate() {
+        let row = (y as u32 * rows / h) * cols;
+        for (x, value) in line.iter().enumerate() {
+            sums[(row + x as u32 * cols / w) as usize] += u64::from(*value);
+        }
+    }
+    let tile = |index: usize| {
+        let (col, row) = (index as u32 % cols, index as u32 / cols);
+        let (x0, x1) = (col * w / cols, (col + 1) * w / cols);
+        let (y0, y1) = (row * h / rows, (row + 1) * h / rows);
+        [x0, y0, x1 - x0, y1 - y0]
+    };
+    let mut tiles: Vec<(usize, f64)> = sums
+        .iter()
+        .enumerate()
+        .map(|(index, sum)| {
+            let [_, _, tw, th] = tile(index);
+            (index, *sum as f64 / f64::from((tw * th).max(1)))
+        })
+        .filter(|(_, mean)| *mean >= 0.5)
+        .collect();
+    tiles.sort_by(|a, b| b.1.total_cmp(&a.1));
+    tiles
+        .into_iter()
+        .take(3)
+        .map(|(index, mean)| {
+            let rect = tile(index);
+            let (cx, cy) = (rect[0] + rect[2] / 2, rect[1] + rect[3] / 2);
+            let across = ["left", "center", "right"][(cx * 3 / w).min(2) as usize];
+            let down = ["Top", "Middle", "Bottom"][(cy * 3 / h).min(2) as usize];
+            let name = if (down, across) == ("Middle", "center") { "Middle".to_string() } else { format!("{down} {across}") };
+            Hot { rect, mean, name, at: (cx, cy) }
+        })
+        .collect()
+}
+
+/// Where the two differ, as a picture: each pixel's difference made
+/// `amp` times larger, as a heat map from black through the accent's blue
+/// to yellow, or in gray.
+fn difference(raw: &[u8], (w, h): (u32, u32), amp: u32, gray: bool) -> Frame {
+    use rayon::prelude::*;
+    let lut: Vec<u32> = (0..256u32)
+        .map(|value| {
+            let level = (value * amp).min(255);
+            match gray {
+                true => level << 16 | level << 8 | level,
+                false if level < 128 => ui::mix(0x000000, 0x3E63DD, level * 2),
+                false => ui::mix(0x3E63DD, 0xFFD166, (level - 128) * 2),
+            }
+        })
+        .collect();
+    let pixels: Vec<u32> = raw.par_iter().map(|value| lut[*value as usize]).collect();
+    Frame::still(w, h, (w, h), pixels)
+}
+
+/// A picture as it is drawn: a pixel to a word.
+fn frame_of(image: &RgbImage) -> Frame {
+    use rayon::prelude::*;
+    let pixels: Vec<u32> = image.as_raw().par_chunks_exact(3).map(|p| u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2])).collect();
+    Frame::still(image.width(), image.height(), image.dimensions(), pixels)
+}
+
+/// A picture drawn back into one to save.
+fn image_of(frame: &Frame) -> RgbImage {
+    let bytes: Vec<u8> = frame.pixels.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
+    RgbImage::from_raw(frame.width, frame.height, bytes).unwrap_or_else(|| RgbImage::new(frame.width, frame.height))
+}
+
+/// What a file is, as the numbers set them side by side.
+#[derive(Clone, Debug, Default)]
+pub struct Facts {
+    pub format: String,
+    pub bytes: u64,
+    /// A JPEG's quality, as its tables give it away.
+    pub quality: Option<u32>,
+    /// How a JPEG keeps its color: 4:4:4, 4:2:0 and so on.
+    pub chroma: Option<&'static str>,
+    pub profile: Option<String>,
+}
+
+fn facts(path: &Path) -> Facts {
+    let ext = path.extension().map(|ext| ext.to_string_lossy().to_uppercase()).unwrap_or_default();
+    let mut facts = Facts { format: ext, bytes: std::fs::metadata(path).map_or(0, |meta| meta.len()), ..Facts::default() };
+    if files::is_url(path) {
+        return facts;
+    }
+    if let Ok(picture) = crate::picmeta::read(path) {
+        facts.format = picture.format.unwrap_or(facts.format);
+        facts.bytes = picture.bytes;
+        facts.profile = picture.icc.map(|(name, _)| name);
+    }
+    if facts.format == "JPG" {
+        facts.format = "JPEG".into();
+    }
+    if facts.format == "JPEG" {
+        let mut head = vec![0u8; 1 << 18];
+        let read = std::fs::File::open(path).and_then(|mut file| std::io::Read::read(&mut file, &mut head)).unwrap_or(0);
+        (facts.quality, facts.chroma) = jpeg_facts(&head[..read]);
+    }
+    facts
+}
+
+/// The IJG luminance table that quality 50 stands for.
+const LUMA: [u32; 64] = [
+    16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56, 14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68,
+    109, 103, 77, 24, 35, 55, 64, 81, 104, 113, 92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
+];
+
+/// A JPEG's quality, from how its luminance table is scaled against the
+/// IJG one, and how its color is subsampled, from the start of the file.
+pub fn jpeg_facts(bytes: &[u8]) -> (Option<u32>, Option<&'static str>) {
+    if !bytes.starts_with(&[0xFF, 0xD8]) {
+        return (None, None);
+    }
+    let (mut quality, mut chroma) = (None, None);
+    let mut at = 2;
+    while at + 4 <= bytes.len() {
+        if bytes[at] != 0xFF {
+            break;
+        }
+        let marker = bytes[at + 1];
+        if marker == 0xFF {
+            at += 1;
+            continue;
+        }
+        let len = usize::from(u16::from_be_bytes([bytes[at + 2], bytes[at + 3]]));
+        let Some(body) = bytes.get(at + 4..at + 2 + len) else { break };
+        match marker {
+            0xDB => {
+                let mut p = 0;
+                while p < body.len() {
+                    let (wide, table) = (body[p] >> 4 != 0, body[p] & 15);
+                    p += 1;
+                    let n = if wide { 128 } else { 64 };
+                    let Some(values) = body.get(p..p + n) else { break };
+                    if table == 0 && quality.is_none() {
+                        let sum: u32 = if wide { values.chunks_exact(2).map(|v| u32::from(u16::from_be_bytes([v[0], v[1]]))).sum() } else { values.iter().map(|v| u32::from(*v)).sum() };
+                        let scale = f64::from(sum) * 100.0 / f64::from(LUMA.iter().sum::<u32>());
+                        let q = if scale <= 100.0 { (200.0 - scale) / 2.0 } else { 5000.0 / scale };
+                        quality = Some(q.round().clamp(1.0, 100.0) as u32);
+                    }
+                    p += n;
+                }
+            }
+            0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
+                chroma = match body.get(5) {
+                    Some(1) => Some("gray"),
+                    Some(3) if body.len() >= 11 => {
+                        let (luma, color) = (body[7], body[10]);
+                        let (h, v) = ((luma >> 4) / (color >> 4).max(1), (luma & 15) / (color & 15).max(1));
+                        Some(match (h, v) {
+                            (1, 1) => "4:4:4",
+                            (2, 1) => "4:2:2",
+                            (2, 2) => "4:2:0",
+                            (4, 1) => "4:1:1",
+                            (1, 2) => "4:4:0",
+                            _ => "other",
+                        })
+                    }
+                    _ => None,
+                };
+            }
+            0xDA => break,
+            _ => {}
+        }
+        at += 2 + len;
+    }
+    (quality, chroma)
+}
+
+/// What a click or a press is on.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Hit {
+    Mode(Mode),
+    Swap,
+    Zoom,
+    Close,
+    Lock,
+    Speed(u64),
+    Pause,
+    Onion([i32; 2]),
+    Amp(u32),
+    Gray(bool),
+    Hot(usize),
+    Copy,
+    Save,
+}
+
+/// The button held down on the pictures: a pan when it moves, a look
+/// closer when it does not; or on the fade's slider.
+#[derive(Clone, Copy)]
+enum Press {
+    Picture { from: (f64, f64), center: (f64, f64), moved: bool },
+    Slider([i32; 2]),
+}
+
+/// A part of a picture, fitted to a size and kept, so that moving the
+/// pointer does not cut and scale the whole picture again.
+struct Layer {
+    which: u32,
+    shown: [i64; 4],
+    size: (i32, i32),
+    zoom: u32,
+    frame: Arc<Frame>,
+}
 
 pub struct Compare {
     ticket: u64,
-    /// Showing where the two differ, rather than one beside the other.
-    showing_delta: bool,
-    /// Flickering between the two in place: the one shown, and when the
-    /// other takes its turn.
-    pub flicker: Option<(usize, Instant)>,
-    delta: Option<Delta>,
     /// The two, the first on the left of the divider.
     ids: [usize; 2],
-    images: Option<[Arc<RgbImage>; 2]>,
+    bytes: [u64; 2],
+    facts: Option<[Facts; 2]>,
+    /// The two as they are drawn, made once on another thread.
+    images: Option<[Arc<Frame>; 2]>,
     failed: Option<String>,
     /// How near the smaller file is to the larger, taken for the original,
     /// once worked out; `None` within when they are not of a size. The
     /// larger, by id.
     score: Option<Option<f64>>,
     original: usize,
+    stats: Option<Arc<Stats>>,
+    /// Pictures of the difference, by how they were made: amplified, gray.
+    differences: Vec<((u32, bool), Arc<Frame>)>,
+    making: Option<(u32, bool)>,
+    pub mode: Mode,
+    /// Where the divider is across the picture, 0 to 1.
+    split: f64,
+    locked: bool,
+    /// Flickering: the one shown, and when the other takes its turn.
+    pub flicker: Option<(usize, Instant)>,
+    speed: u64,
+    paused: bool,
+    /// Space held: the first alone.
+    holding: bool,
+    /// How much of the second shows over the first, in the fade: 0 to 100.
+    onion: u32,
+    amp: u32,
+    gray: bool,
     zoom: u32,
     center: (f64, f64),
-    /// Where the pictures were drawn, for clicks.
+    show_hot: bool,
+    hot: Option<usize>,
+    /// Everything about the pictures shown; `u` takes it away.
+    chrome: bool,
+    /// The numbers, at the side.
+    numbers: bool,
+    press: Option<Press>,
+    drawn: Vec<(Hit, [i32; 4])>,
+    /// Where the pictures were drawn, for clicks: the box, and in it the
+    /// part of the first picture shown and where.
     place: [i32; 4],
+    view: Option<([f64; 4], [i32; 4])>,
+    layers: RefCell<Vec<Layer>>,
+}
+
+impl Compare {
+    fn same_size(&self) -> bool {
+        self.images.as_ref().is_some_and(|[a, b]| (a.width, a.height) == (b.width, b.height))
+    }
+
+    fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+        self.flicker = (mode == Mode::Flicker).then(|| (0, Instant::now() + Duration::from_millis(self.speed)));
+        self.paused = false;
+    }
+
+    /// The part of a picture shown, fitted to `size`: scaled once, then
+    /// kept for as long as the view does not change.
+    fn layer(&self, which: u32, source: &Frame, shown: [f64; 4], size: (i32, i32), zoom: u32) -> Option<Arc<Frame>> {
+        use rayon::prelude::*;
+        let key = shown.map(|v| (v * 1000.0).round() as i64);
+        let mut layers = self.layers.borrow_mut();
+        if let Some(layer) = layers.iter().find(|l| l.which == which && l.shown == key && l.size == size && l.zoom == zoom) {
+            return Some(layer.frame.clone());
+        }
+        let (w, h) = size;
+        let (sw, sh) = (source.width as usize, source.height as usize);
+        if w <= 0 || h <= 0 || sw == 0 || sh == 0 || source.pixels.len() < sw * sh {
+            return None;
+        }
+        let whole = shown[0] <= 0.0 && shown[1] <= 0.0 && shown[2] >= sw as f64 - 0.5 && shown[3] >= sh as f64 - 0.5;
+        let mut pixels = vec![0u32; w as usize * h as usize];
+        if whole && w as usize <= sw {
+            // The whole made smaller, smoothly.
+            Canvas::new(&mut pixels, w as u32, h as u32).image(source, 0, 0, w, h);
+        } else {
+            // Made larger, each pixel a square block: what the encoder did
+            // shows as it is.
+            let columns: Vec<usize> = (0..w as usize).map(|x| ((shown[0] + (x as f64 + 0.5) * shown[2] / f64::from(w)) as usize).min(sw - 1)).collect();
+            pixels.par_chunks_exact_mut(w as usize).enumerate().for_each(|(y, row)| {
+                let sy = ((shown[1] + (y as f64 + 0.5) * shown[3] / f64::from(h)) as usize).min(sh - 1);
+                let from = &source.pixels[sy * sw..][..sw];
+                for (pixel, x) in row.iter_mut().zip(&columns) {
+                    *pixel = from[*x];
+                }
+            });
+        }
+        let frame = Arc::new(Frame::still(w as u32, h as u32, (w as u32, h as u32), pixels));
+        if layers.len() >= 6 {
+            layers.remove(0);
+        }
+        layers.push(Layer { which, shown: key, size, zoom, frame: frame.clone() });
+        Some(frame)
+    }
+
+    /// Of the second picture, the part that matches the first's `shown`:
+    /// the same share of it, should it be of another size.
+    fn second_shown(&self, shown: [f64; 4]) -> [f64; 4] {
+        let Some([a, b]) = &self.images else { return shown };
+        let (kx, ky) = (f64::from(b.width) / f64::from(a.width), f64::from(b.height) / f64::from(a.height));
+        [shown[0] * kx, shown[1] * ky, shown[2] * kx, shown[3] * ky]
+    }
+
+    fn difference_now(&self) -> Option<&Arc<Frame>> {
+        self.differences.iter().find(|(look, _)| *look == (self.amp, self.gray)).map(|(_, image)| image)
+    }
+
+    /// The numbers, as words to paste somewhere.
+    fn summary(&self, names: &[String; 2]) -> String {
+        let mut lines = vec![format!("{} vs {}", names[0], names[1])];
+        let mut first = Vec::new();
+        if let Some(Some(score)) = self.score {
+            first.push(format!("SSIMULACRA2 {score:.1} ({})", verdict(score)));
+        }
+        if let Some(stats) = &self.stats {
+            first.push(if stats.psnr.is_finite() { format!("PSNR {:.1} dB", stats.psnr) } else { "identical".to_string() });
+            first.push(format!("changed {:.1}%", stats.changed * 100.0));
+            first.push(format!("largest Δ {}/255", stats.most));
+            lines.push(first.join(" · "));
+            lines.push(format!("mean Δ R {:.1} G {:.1} B {:.1}", stats.mean[0], stats.mean[1], stats.mean[2]));
+        } else if !first.is_empty() {
+            lines.push(first.join(" · "));
+        }
+        if let (Some(facts), Some(images)) = (&self.facts, &self.images) {
+            let about = |which: usize| {
+                let f = &facts[which];
+                let pixels = f64::from(images[which].width) * f64::from(images[which].height);
+                let quality = f.quality.map_or(String::new(), |q| format!(" q{q}"));
+                let chroma = f.chroma.map_or(String::new(), |c| format!(" {c}"));
+                format!("{}: {}{quality}{chroma}, {}, {:.2} bits/pixel", names[which], f.format, meta::human_size(f.bytes), f.bytes as f64 * 8.0 / pixels.max(1.0))
+            };
+            lines.push(format!("{} · {}", about(0), about(1)));
+        }
+        lines.join("\n")
+    }
 }
 
 impl App {
     /// Compares the two marked, or the one marked and the one on view; or,
     /// with none marked, the only two pictures listed.
     pub(super) fn open_compare(&mut self) {
+        self.open_compare_in(Mode::Swipe);
+    }
+
+    fn open_compare_in(&mut self, mode: Mode) {
         let here = self.list[self.focus()];
         let marked: Vec<usize> = self.list.iter().copied().filter(|id| self.marks.contains(id)).collect();
         // Two pictures listed and none marked: those two, nothing to ask.
@@ -101,42 +503,88 @@ impl App {
         let jobs: Vec<(PathBuf, Transform)> = ids.iter().map(|id| (self.files[*id].clone(), self.transforms.get(id).copied().unwrap_or_default())).collect();
         // The score is of one against the other: the larger file is taken
         // for the original, whichever side it is shown on.
-        let size = |id: usize| std::fs::metadata(&self.files[id]).map_or(0, |meta| meta.len());
-        let first_original = size(ids[0]) >= size(ids[1]);
+        let bytes = ids.map(|id| std::fs::metadata(&self.files[id]).map_or(0, |meta| meta.len()));
+        let first_original = bytes[0] >= bytes[1];
         let original = if first_original { ids[0] } else { ids[1] };
         let proxy = self.proxy.clone();
-        // Decoded, as they are shown, on another thread; then scored.
+        // Read, decoded as they are shown, measured and scored, on another
+        // thread, each told as it is ready.
         std::thread::spawn(move || {
+            let _ = proxy.send_event(Event::CompareFacts(ticket, Box::new([facts(&jobs[0].0), facts(&jobs[1].0)])));
             let open = |(path, transform): &(PathBuf, Transform)| -> Result<RgbImage, String> {
                 let image = crate::decode::open_guarded(path).map_err(|error| format!("{}: {error}", path.display()))?;
                 Ok(convert::flat(&convert::turned(image, *transform)))
             };
-            let images = open(&jobs[0]).and_then(|a| Ok([Arc::new(a), Arc::new(open(&jobs[1])?)]));
-            let both = images.as_ref().ok().cloned();
-            let _ = proxy.send_event(Event::CompareLoaded(ticket, images));
-            if let Some([a, b]) = both {
-                // Where they differ first, being quick; then the score.
-                if a.dimensions() == b.dimensions() {
-                    let _ = proxy.send_event(Event::CompareDelta(ticket, Delta::of(&a, &b)));
-                }
-                let (reference, other) = if first_original { (&a, &b) } else { (&b, &a) };
-                let score = (a.dimensions() == b.dimensions()).then(|| convert::score(reference, other)).flatten();
-                let _ = proxy.send_event(Event::CompareScore(ticket, score));
+            let images = open(&jobs[0]).and_then(|a| Ok([a, open(&jobs[1])?]));
+            let frames = images.as_ref().map(|[a, b]| [Arc::new(frame_of(a)), Arc::new(frame_of(b))]).map_err(Clone::clone);
+            let _ = proxy.send_event(Event::CompareLoaded(ticket, frames));
+            let both = images.ok();
+            let Some([a, b]) = both else { return };
+            if a.dimensions() == b.dimensions() {
+                // The quick numbers and where they differ first; then the score.
+                let stats = Stats::of(&a, &b);
+                let look = (8, false);
+                let image = difference(&stats.raw, stats.size, look.0, look.1);
+                let _ = proxy.send_event(Event::CompareStats(ticket, Arc::new(stats)));
+                let _ = proxy.send_event(Event::CompareDifference(ticket, look, Arc::new(image)));
             }
+            let (reference, other) = if first_original { (&a, &b) } else { (&b, &a) };
+            let score = (a.dimensions() == b.dimensions()).then(|| convert::score(reference, other)).flatten();
+            let _ = proxy.send_event(Event::CompareScore(ticket, score));
         });
-        self.compare = Some(Compare { ticket, showing_delta: false, flicker: None, delta: None, ids, images: None, failed: None, score: None, original, zoom: 0, center: (0.5, 0.5), place: [0; 4] });
+        let mut compare = Compare {
+            ticket,
+            ids,
+            bytes,
+            facts: None,
+            images: None,
+            failed: None,
+            score: None,
+            original,
+            stats: None,
+            differences: Vec::new(),
+            making: Some((8, false)),
+            mode: Mode::Swipe,
+            split: 0.5,
+            locked: false,
+            flicker: None,
+            speed: 500,
+            paused: false,
+            holding: false,
+            onion: 50,
+            amp: 8,
+            gray: false,
+            zoom: 0,
+            center: (0.5, 0.5),
+            show_hot: true,
+            hot: None,
+            chrome: true,
+            numbers: true,
+            press: None,
+            drawn: Vec::new(),
+            place: [0; 4],
+            view: None,
+            layers: RefCell::new(Vec::new()),
+        };
+        compare.set_mode(mode);
+        self.compare = Some(compare);
         self.menu = None;
         self.redraw();
     }
 
-    /// --compare: opens in Compare, when there is a pair to compare.
-    pub fn compare_on_open(&mut self) -> bool {
-        self.open_compare();
+    /// --compare: opens in Compare, in the mode asked for, when there is a
+    /// pair to compare.
+    pub fn compare_on_open(&mut self, mode: Mode) -> bool {
+        self.open_compare_in(mode);
         self.compare.is_some()
     }
 
-    pub(super) fn compare_loaded(&mut self, ticket: u64, images: Result<[Arc<RgbImage>; 2], String>) {
-        let Some(compare) = self.compare.as_mut().filter(|compare| compare.ticket == ticket) else { return };
+    fn compare_of(&mut self, ticket: u64) -> Option<&mut Compare> {
+        self.compare.as_mut().filter(|compare| compare.ticket == ticket)
+    }
+
+    pub(super) fn compare_loaded(&mut self, ticket: u64, images: Result<[Arc<Frame>; 2], String>) {
+        let Some(compare) = self.compare_of(ticket) else { return };
         match images {
             Ok(images) => compare.images = Some(images),
             Err(error) => compare.failed = Some(error),
@@ -144,181 +592,977 @@ impl App {
         self.redraw();
     }
 
+    pub(super) fn compare_facts(&mut self, ticket: u64, facts: [Facts; 2]) {
+        if let Some(compare) = self.compare_of(ticket) {
+            compare.facts = Some(facts);
+            self.redraw();
+        }
+    }
+
     pub(super) fn compare_score(&mut self, ticket: u64, score: Option<f64>) {
-        if let Some(compare) = self.compare.as_mut().filter(|compare| compare.ticket == ticket) {
+        if let Some(compare) = self.compare_of(ticket) {
             compare.score = Some(score);
             self.redraw();
         }
     }
 
-    pub(super) fn compare_delta(&mut self, ticket: u64, delta: Delta) {
-        if let Some(compare) = self.compare.as_mut().filter(|compare| compare.ticket == ticket) {
-            compare.delta = Some(delta);
+    pub(super) fn compare_stats(&mut self, ticket: u64, stats: Arc<Stats>) {
+        if let Some(compare) = self.compare_of(ticket) {
+            compare.stats = Some(stats);
             self.redraw();
         }
     }
 
-    pub(super) fn compare_key(&mut self, key: Key<&str>) {
+    pub(super) fn compare_difference(&mut self, ticket: u64, look: (u32, bool), image: Arc<Frame>) {
+        let Some(compare) = self.compare_of(ticket) else { return };
+        if compare.making == Some(look) {
+            compare.making = None;
+        }
+        // The one shown and the one before: a step back is at once.
+        compare.differences.retain(|(had, _)| *had != look);
+        compare.differences.push((look, image));
+        if compare.differences.len() > 2 {
+            compare.differences.remove(0);
+        }
+        self.redraw();
+        self.make_difference();
+    }
+
+    /// The difference as it is now asked for, made on another thread if it
+    /// is not at hand.
+    fn make_difference(&mut self) {
+        let proxy = self.proxy.clone();
         let Some(compare) = &mut self.compare else { return };
+        let look = (compare.amp, compare.gray);
+        let Some(stats) = compare.stats.clone() else { return };
+        if compare.difference_now().is_some() || compare.making.is_some() {
+            return;
+        }
+        compare.making = Some(look);
+        let ticket = compare.ticket;
+        std::thread::spawn(move || {
+            let image = difference(&stats.raw, stats.size, look.0, look.1);
+            let _ = proxy.send_event(Event::CompareDifference(ticket, look, Arc::new(image)));
+        });
+    }
+
+    pub(super) fn compare_saved(&mut self, said: Result<String, String>) {
+        match said {
+            Ok(words) => self.toast(words),
+            Err(error) => self.toast(format!("Not saved · {error}")),
+        }
+    }
+
+    /// The picture of the difference written beside the first file.
+    fn save_difference(&mut self) {
+        let names = self.compare.as_ref().map(|compare| compare.ids.map(|id| self.files[id].clone()));
+        let Some(compare) = &self.compare else { return };
+        let (Some(names), Some(image)) = (names, compare.difference_now().cloned()) else {
+            return self.toast(if compare.images.is_some() && !compare.same_size() { "Different sizes · no difference" } else { "Still working…" });
+        };
+        let stem = |path: &PathBuf| path.file_stem().map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
+        let file = format!("{}-vs-{}.difference.png", stem(&names[0]), stem(&names[1]));
+        let to = names[0].parent().map_or_else(|| PathBuf::from(&file), |dir| dir.join(&file));
+        if self.options.dry_run {
+            return self.toast(format!("Would save {file}"));
+        }
+        let proxy = self.proxy.clone();
+        self.toast(format!("Saving {file}…"));
+        std::thread::spawn(move || {
+            let said = image_of(&image).save(&to).map(|()| format!("Saved {file}")).map_err(|error| error.to_string());
+            let _ = proxy.send_event(Event::CompareSaved(said));
+        });
+    }
+
+    fn compare_names(&self) -> Option<[String; 2]> {
+        Some(self.compare.as_ref()?.ids.map(|id| self.name_of(id)))
+    }
+
+    /// Goes to a hotspot: close enough that it fills the view.
+    fn go_to_hot(&mut self, index: usize) {
+        let Some(compare) = &mut self.compare else { return };
+        let (Some(stats), Some([a, _])) = (&compare.stats, &compare.images) else { return };
+        let Some(hot) = stats.hots.get(index) else { return };
+        let [x, y, w, h] = hot.rect;
+        let (pw, ph) = (compare.place[2].max(1), compare.place[3].max(1));
+        // The closest of the zooms at which all of it is still in view.
+        compare.zoom = [4, 2, 1].into_iter().find(|z| pw / *z as i32 >= w as i32 && ph / *z as i32 >= h as i32).unwrap_or(1);
+        compare.center = ((f64::from(x) + f64::from(w) / 2.0) / f64::from(a.width), (f64::from(y) + f64::from(h) / 2.0) / f64::from(a.height));
+        compare.hot = Some(index);
+        compare.show_hot = true;
+        if compare.mode == Mode::Side {
+            compare.set_mode(Mode::Swipe);
+        }
+        self.redraw();
+    }
+
+    pub(super) fn compare_key(&mut self, key: Key<&str>) {
+        let shift = self.modifiers.shift_key();
+        let Some(compare) = &mut self.compare else { return };
+        let hots = compare.stats.as_ref().map_or(0, |stats| stats.hots.len());
         match key {
+            // With the UI away, Esc brings it back first.
+            Key::Named(NamedKey::Escape) if !compare.chrome => compare.chrome = true,
             Key::Named(NamedKey::Escape) | Key::Character("q") => self.compare = None,
-            // One in place of the other and back, over and over: the eye
-            // catches what changes.
-            Key::Character("b") => {
-                compare.flicker = match compare.flicker {
-                    Some(_) => None,
-                    None => Some((0, Instant::now() + FLICKER)),
-                };
-                compare.showing_delta = false;
+            Key::Character(digit @ ("1" | "2" | "3" | "4" | "5")) => {
+                let at = digit.parse::<usize>().unwrap_or(1) - 1;
+                compare.set_mode(Mode::ALL[at]);
             }
-            // Where they differ, and back.
-            Key::Character("d") => match compare.delta.is_some() {
-                true => (compare.showing_delta, compare.flicker) = (!compare.showing_delta, None),
-                false if compare.images.as_ref().is_some_and(|[a, b]| a.dimensions() != b.dimensions()) => return self.toast("Different sizes · no difference"),
-                false => return self.toast("Still working…"),
-            },
+            // As they were before the modes: b flickers, d differs, each
+            // again going back to the swipe.
+            Key::Character("b") => compare.set_mode(if compare.mode == Mode::Flicker { Mode::Swipe } else { Mode::Flicker }),
+            Key::Character("d") => compare.set_mode(if compare.mode == Mode::Difference { Mode::Swipe } else { Mode::Difference }),
             // The other way round: the second on the left.
             Key::Named(NamedKey::Tab) => {
                 compare.ids.swap(0, 1);
+                compare.bytes.swap(0, 1);
                 if let Some(images) = &mut compare.images {
                     images.swap(0, 1);
                 }
+                if let Some(facts) = &mut compare.facts {
+                    facts.swap(0, 1);
+                }
+                compare.layers.borrow_mut().clear();
             }
+            Key::Named(NamedKey::Space) if compare.mode == Mode::Flicker => compare.paused = !compare.paused,
+            Key::Named(NamedKey::Space) => compare.holding = true,
+            Key::Character("l") => compare.locked = !compare.locked,
             Key::Character("z") => {
                 let at = ZOOMS.iter().position(|z| *z == compare.zoom).unwrap_or(0);
                 compare.zoom = ZOOMS[(at + 1) % ZOOMS.len()];
             }
+            Key::Character("0") => compare.zoom = 0,
+            Key::Character("h") => compare.show_hot = !compare.show_hot,
+            Key::Character("]") | Key::Character("[") if hots > 0 => {
+                let forward = key == Key::Character("]");
+                let next = match compare.hot {
+                    Some(at) if forward => (at + 1) % hots,
+                    Some(at) => (at + hots - 1) % hots,
+                    None if forward => 0,
+                    None => hots - 1,
+                };
+                return self.go_to_hot(next);
+            }
+            // Less and more of whatever the mode has to set, else zoom.
+            Key::Character(sign @ ("-" | "+" | "=")) => {
+                let up = sign != "-";
+                match compare.mode {
+                    Mode::Flicker => {
+                        let at = SPEEDS.iter().position(|s| *s == compare.speed).unwrap_or(1);
+                        compare.speed = SPEEDS[if up { at.saturating_sub(1) } else { (at + 1).min(SPEEDS.len() - 1) }];
+                    }
+                    Mode::Onion => compare.onion = if up { (compare.onion + 10).min(100) } else { compare.onion.saturating_sub(10) },
+                    Mode::Difference => {
+                        let at = AMPS.iter().position(|a| *a == compare.amp).unwrap_or(2);
+                        compare.amp = AMPS[if up { (at + 1).min(AMPS.len() - 1) } else { at.saturating_sub(1) }];
+                    }
+                    _ => {
+                        let at = ZOOMS.iter().position(|z| *z == compare.zoom).unwrap_or(0);
+                        compare.zoom = ZOOMS[if up { (at + 1).min(ZOOMS.len() - 1) } else { at.saturating_sub(1) }];
+                    }
+                }
+            }
+            Key::Character("g") if compare.mode == Mode::Difference => compare.gray = !compare.gray,
+            Key::Character("i") => compare.numbers = !compare.numbers,
+            Key::Character("u") => {
+                compare.chrome = !compare.chrome;
+                if !compare.chrome {
+                    self.redraw();
+                    return self.toast("u · the UI back");
+                }
+            }
+            Key::Character("c") => {
+                let Some(names) = self.compare_names() else { return };
+                let Some(compare) = &self.compare else { return };
+                let words = compare.summary(&names);
+                let done = ops::set_clipboard(&words);
+                return self.toast(if done { "Copied the numbers" } else { "No clipboard helper (xclip, xsel or wl-copy)" });
+            }
+            Key::Character("s") => return self.save_difference(),
+            // Close up, the arrows look about: a fifth of the view a press,
+            // a whole view with Shift.
+            Key::Named(named @ (NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::ArrowUp | NamedKey::ArrowDown)) if compare.zoom > 0 => {
+                if let Some((shown, _)) = compare.view {
+                    let Some([a, _]) = &compare.images else { return };
+                    let share = if shift { 1.0 } else { 0.2 };
+                    let (dx, dy) = (shown[2] / f64::from(a.width) * share, shown[3] / f64::from(a.height) * share);
+                    let (x, y) = &mut compare.center;
+                    match named {
+                        NamedKey::ArrowLeft => *x -= dx,
+                        NamedKey::ArrowRight => *x += dx,
+                        NamedKey::ArrowUp => *y -= dy,
+                        _ => *y += dy,
+                    }
+                    *x = x.clamp(0.0, 1.0);
+                    *y = y.clamp(0.0, 1.0);
+                }
+            }
             _ => return,
         }
+        self.make_difference();
         self.redraw();
     }
 
-    /// A click looks closer there.
-    pub(super) fn compare_click(&mut self, x: f64, y: f64) {
+    /// Space let go: both again.
+    pub(super) fn compare_key_up(&mut self, key: &Key<&str>) {
+        if let (Some(compare), Key::Named(NamedKey::Space)) = (&mut self.compare, key) {
+            if compare.holding {
+                compare.holding = false;
+                self.redraw();
+            }
+        }
+    }
+
+    pub(super) fn compare_press(&mut self, x: f64, y: f64) {
         let Some(compare) = &mut self.compare else { return };
-        let Some(images) = &compare.images else { return };
-        if !in_rect((x, y), compare.place) {
-            return;
+        let hit = compare.drawn.iter().rev().find(|(_, rect)| in_rect((x, y), *rect)).map(|(hit, _)| *hit);
+        match hit {
+            Some(Hit::Mode(mode)) => compare.set_mode(mode),
+            Some(Hit::Swap) => return self.compare_key(Key::Named(NamedKey::Tab)),
+            Some(Hit::Zoom) => return self.compare_key(Key::Character("z")),
+            Some(Hit::Close) => self.compare = None,
+            Some(Hit::Lock) => compare.locked = !compare.locked,
+            Some(Hit::Speed(speed)) => compare.speed = speed,
+            Some(Hit::Pause) => compare.paused = !compare.paused,
+            Some(Hit::Onion(track)) => {
+                compare.press = Some(Press::Slider(track));
+                return self.compare_motion(x, y);
+            }
+            Some(Hit::Amp(amp)) => compare.amp = amp,
+            Some(Hit::Gray(gray)) => compare.gray = gray,
+            Some(Hit::Hot(index)) => return self.go_to_hot(index),
+            Some(Hit::Copy) => return self.compare_key(Key::Character("c")),
+            Some(Hit::Save) => return self.save_difference(),
+            None if in_rect((x, y), compare.place) => compare.press = Some(Press::Picture { from: (x, y), center: compare.center, moved: false }),
+            None => return,
         }
-        let size = (f64::from(images[0].width()), f64::from(images[0].height()));
-        let [px, py, pw, ph] = compare.place;
-        let (shown, dest) = shown_region(size, [px, py, pw, ph], compare.zoom, compare.center);
-        let fx = ((x - f64::from(dest[0])) / f64::from(dest[2].max(1))).clamp(0.0, 1.0);
-        let fy = ((y - f64::from(dest[1])) / f64::from(dest[3].max(1))).clamp(0.0, 1.0);
-        compare.center = ((shown[0] + fx * shown[2]) / size.0, (shown[1] + fy * shown[3]) / size.1);
-        if compare.zoom == 0 {
-            compare.zoom = 1;
+        self.make_difference();
+        self.redraw();
+    }
+
+    /// The pointer moved: a drag pans, close up; on the slider, it fades.
+    pub(super) fn compare_motion(&mut self, x: f64, y: f64) {
+        let Some(compare) = &mut self.compare else { return };
+        match &mut compare.press {
+            Some(Press::Slider([from, to])) => {
+                let share = (x - f64::from(*from)) / f64::from((*to - *from).max(1));
+                compare.onion = (share.clamp(0.0, 1.0) * 100.0).round() as u32;
+            }
+            Some(Press::Picture { from, center, moved }) => {
+                let (dx, dy) = (x - from.0, y - from.1);
+                *moved |= dx.hypot(dy) > 4.0;
+                if *moved && compare.zoom > 0 {
+                    if let Some([a, _]) = &compare.images {
+                        let z = f64::from(compare.zoom);
+                        compare.center.0 = (center.0 - dx / z / f64::from(a.width)).clamp(0.0, 1.0);
+                        compare.center.1 = (center.1 - dy / z / f64::from(a.height)).clamp(0.0, 1.0);
+                    }
+                }
+            }
+            None => {}
         }
         self.redraw();
     }
 
+    /// Let go: a press that did not move looks closer there, or back out.
+    pub(super) fn compare_release(&mut self, x: f64, y: f64) {
+        let Some(compare) = &mut self.compare else { return };
+        let press = compare.press.take();
+        if let Some(Press::Picture { moved: false, .. }) = press {
+            if compare.zoom > 0 {
+                compare.zoom = 0;
+                compare.hot = None;
+            } else if let (Some((shown, dest)), Some([a, _])) = (compare.view, &compare.images) {
+                let fx = ((x - f64::from(dest[0])) / f64::from(dest[2].max(1))).clamp(0.0, 1.0);
+                let fy = ((y - f64::from(dest[1])) / f64::from(dest[3].max(1))).clamp(0.0, 1.0);
+                compare.center = ((shown[0] + fx * shown[2]) / f64::from(a.width), (shown[1] + fy * shown[3]) / f64::from(a.height));
+                compare.zoom = 1;
+            }
+        }
+        self.redraw();
+    }
+
+    /// The wheel zooms, about the pointer when it starts from the whole.
     pub(super) fn compare_wheel(&mut self, lines: f64) {
+        let mouse = self.mouse;
         let Some(compare) = &mut self.compare else { return };
         let at = ZOOMS.iter().position(|z| *z == compare.zoom).unwrap_or(0);
         let to = if lines > 0.0 { (at + 1).min(ZOOMS.len() - 1) } else { at.saturating_sub(1) };
-        if to != at {
-            compare.zoom = ZOOMS[to];
-            self.redraw();
+        if to == at {
+            return;
         }
+        if compare.zoom == 0 {
+            if let (Some((shown, dest)), Some([a, _])) = (compare.view, &compare.images) {
+                if in_rect(mouse, dest) {
+                    let fx = (mouse.0 - f64::from(dest[0])) / f64::from(dest[2].max(1));
+                    let fy = (mouse.1 - f64::from(dest[1])) / f64::from(dest[3].max(1));
+                    compare.center = ((shown[0] + fx * shown[2]) / f64::from(a.width), (shown[1] + fy * shown[3]) / f64::from(a.height));
+                }
+            }
+        }
+        compare.zoom = ZOOMS[to];
+        self.redraw();
     }
 
     pub(super) fn draw_compare(&mut self, canvas: &mut Canvas, text: &mut Text, px: u32) {
-        let mouse = self.mouse;
-        let Some(compare) = &self.compare else { return };
+        let Some(mut compare) = self.compare.take() else { return };
         let names = compare.ids.map(|id| self.name_of(id));
-        let sizes = compare.ids.map(|id| std::fs::metadata(&self.files[id]).map_or(0, |meta| meta.len()));
+        self.paint_compare(&mut compare, &names, canvas, text, px);
+        self.compare = Some(compare);
+    }
+
+    fn paint_compare(&self, compare: &mut Compare, names: &[String; 2], canvas: &mut Canvas, text: &mut Text, px: u32) {
+        let mouse = self.mouse;
         let pad = px as i32;
         let line = Text::line_height(px);
-        let small = (px * 5 / 6).max(11);
+        let small = (px * 11 / 12).max(12);
         let small_line = Text::line_height(small);
-        canvas.fill(0, 0, canvas.width, canvas.height, 0x0C0C0C);
-        let place = [pad, pad * 2 + line, canvas.width - 2 * pad, canvas.height - (pad * 2 + line) - (pad * 2 + line + small_line)];
+        let mut drawn: Vec<(Hit, [i32; 4])> = Vec::new();
+        canvas.fill(0, 0, canvas.width, canvas.height, STAGE_COLOR);
 
-        // The two, the second from the divider on.
-        let mut dims = [None, None];
-        let delta = compare.delta.as_ref().filter(|_| compare.showing_delta);
-        let flicker = compare.flicker.map(|(side, _)| side);
-        if let (Some(images), Some(side)) = (&compare.images, flicker) {
-            // The one whose turn it is, alone and whole, in the first's terms.
-            dims = [Some(images[0].dimensions()), Some(images[1].dimensions())];
-            let size = (f64::from(images[0].width()), f64::from(images[0].height()));
-            let (shown, dest) = shown_region(size, place, compare.zoom, compare.center);
-            let (kx, ky) = (f64::from(images[side].width()) / size.0, f64::from(images[side].height()) / size.1);
-            if let Some(frame) = cut(&images[side], [shown[0] * kx, shown[1] * ky, shown[2] * kx, shown[3] * ky]) {
-                draw_region(canvas, &frame, dest, compare.zoom.max(u32::from(kx != 1.0)));
-            }
-        } else if let (Some(images), Some(delta)) = (&compare.images, delta) {
-            // Where they differ, bright on black, over the whole.
-            dims = [Some(images[0].dimensions()), Some(images[1].dimensions())];
-            let size = (f64::from(delta.image.width()), f64::from(delta.image.height()));
-            let (shown, dest) = shown_region(size, place, compare.zoom, compare.center);
-            if let Some(frame) = cut(&delta.image, shown) {
-                draw_region(canvas, &frame, dest, compare.zoom);
-            }
-        } else if let Some(images) = &compare.images {
-            dims = [Some(images[0].dimensions()), Some(images[1].dimensions())];
-            let size = (f64::from(images[0].width()), f64::from(images[0].height()));
-            let (shown, dest) = shown_region(size, place, compare.zoom, compare.center);
-            let split = if in_rect(mouse, place) { (mouse.0 as i32).clamp(dest[0], dest[0] + dest[2]) } else { dest[0] + dest[2] / 2 };
-            if let Some(frame) = cut(&images[0], shown) {
-                draw_region(canvas, &frame, dest, compare.zoom);
-            }
-            // The second in the first's terms: the same share of it, should
-            // it be of another size.
-            // Drawn whole into the same place, the first's left of the
-            // divider laid back over it: the two meet there however it
-            // moves, neither shifting.
-            let (kx, ky) = (f64::from(images[1].width()) / size.0, f64::from(images[1].height()) / size.1);
-            let left_w = split - dest[0];
-            let kept = canvas.copy(dest[0], dest[1], left_w, dest[3]);
-            if let Some(frame) = cut(&images[1], [shown[0] * kx, shown[1] * ky, shown[2] * kx, shown[3] * ky]) {
-                draw_region(canvas, &frame, dest, compare.zoom.max(u32::from(kx != 1.0)));
-            }
-            canvas.paste(dest[0], dest[1], left_w, dest[3], &kept);
-            canvas.fill(split - 1, dest[1], 2, dest[3], TEXT_COLOR);
-        } else {
-            let words = compare.failed.clone().map_or("Reading…".to_string(), |error| format!("Not readable · {error}"));
-            text.draw(canvas, place[0] + pad, place[1] + pad, px, DIM_TEXT_COLOR, &words);
+        // With the UI away, the pictures have the whole window.
+        if !compare.chrome {
+            let place = [0, 0, canvas.width, canvas.height];
+            draw_pictures(compare, names, canvas, text, px, place, mouse, false);
+            compare.drawn = drawn;
+            return;
         }
 
-        // Each one's name, size and file size, over its side.
-        let about = |which: usize| {
-            let dims = dims[which].map_or(String::new(), |(w, h)| format!("{w} x {h}   "));
-            format!("{}   {dims}{}", names[which], meta::human_size(sizes[which]))
-        };
-        let (left_words, right_words) = (about(0), about(1));
-        // Flickering, the one not up is dimmed.
-        let color = |which: usize| if flicker.is_some_and(|side| side != which) { DIM_TEXT_COLOR } else { TEXT_COLOR };
-        text.draw(canvas, pad, pad, px, color(0), &left_words);
-        let right_w = text.width(&right_words, px);
-        text.draw(canvas, canvas.width - pad - right_w, pad, px, color(1), &right_words);
+        let bar_h = line + pad * 3 / 2;
+        let foot_h = small_line + pad;
+        let side_w = if compare.numbers && canvas.width >= pad * 56 { (pad * 25).min(canvas.width / 3) } else { 0 };
+        let stage = [0, bar_h, canvas.width - side_w, canvas.height - bar_h - foot_h];
 
-        // How near, and the keys.
-        let y = place[1] + place[3] + pad;
-        let (original, other) = if compare.original == compare.ids[0] { (&names[0], &names[1]) } else { (&names[1], &names[0]) };
-        let verdict_words = match (&compare.score, dims) {
-            _ if delta.is_some() => {
-                let delta = delta.map_or((0.0, 0), |delta| (delta.changed, delta.most));
-                format!("Difference  ·  {:.1}% changed  ·  max {}/255", delta.0 * 100.0, delta.1)
-            }
-            (Some(Some(score)), _) => format!("SSIMULACRA2 {score:.1}  ·  {}  ·  {other} vs {original}", verdict(*score)),
-            (_, [Some(a), Some(b)]) if a != b => "Different sizes: no score".to_string(),
-            (Some(None), _) => "No score".to_string(),
-            (None, _) if compare.images.is_some() => "Scoring…".to_string(),
-            _ => String::new(),
+        // What this mode has to set, over the pictures.
+        let tools_h = line + pad;
+        let tools = compare_tools(compare);
+        let tools_w: i32 = tools.iter().map(|item| item.width(text, px)).sum::<i32>() + pad / 2 * (tools.len() as i32 - 1).max(0);
+        let mut x = stage[0] + (stage[2] - tools_w) / 2;
+        let ty = stage[1] + pad / 2;
+        for item in &tools {
+            x += item.draw(canvas, text, px, x, ty, tools_h - pad / 2, mouse, &mut drawn) + pad / 2;
+        }
+
+        let place = [stage[0] + pad, stage[1] + tools_h + pad / 2, stage[2] - 2 * pad, stage[3] - tools_h - pad];
+        draw_pictures(compare, names, canvas, text, px, place, mouse, true);
+
+        if side_w > 0 {
+            self.draw_numbers(compare, names, canvas, text, px, [canvas.width - side_w, bar_h, side_w, stage[3]], mouse, &mut drawn);
+        }
+        self.draw_compare_bar(compare, names, canvas, text, px, bar_h, mouse, &mut drawn);
+
+        // The keys, and where the pointer is in the picture.
+        let fy = canvas.height - foot_h;
+        canvas.fill(0, fy, canvas.width, foot_h, MENU_COLOR);
+        canvas.fill(0, fy, canvas.width, 1, MENU_EDGE_COLOR);
+        let for_mode = match compare.mode {
+            Mode::Swipe => "l hold the line",
+            Mode::Side => "drag pan",
+            Mode::Flicker => "Space pause  ·  - + speed",
+            Mode::Onion => "- + fade",
+            Mode::Difference => "- + amplify  ·  g gray  ·  s save",
         };
-        text.draw(canvas, pad, y, px, TEXT_COLOR, &verdict_words);
-        let zoom_words = match compare.zoom {
-            0 => "whole picture".to_string(),
+        let hold = if compare.mode == Mode::Flicker { "" } else { "Space hold the first  ·  " };
+        let keys = format!("1–5 mode  ·  {for_mode}  ·  Tab swap  ·  {hold}click look closer  ·  z zoom  ·  h [ ] hotspots  ·  i numbers  ·  u hide all  ·  c copy  ·  Esc close");
+        text.draw(canvas, pad, fy + (foot_h - small_line) / 2, small, DIM_TEXT_COLOR, &keys);
+        let zoom = match compare.zoom {
+            0 => "fit".to_string(),
             z => format!("{}%", z * 100),
         };
-        let difference = if compare.showing_delta { "d side by side" } else { "d difference" };
-        let flicking = if compare.flicker.is_some() { "b stop" } else { "b flicker" };
-        let keys = format!("{zoom_words}  ·  click to look closer  ·  z zoom  ·  {difference}  ·  {flicking}  ·  Tab swap  ·  Esc close");
-        text.draw(canvas, pad, y + line, small, DIM_TEXT_COLOR, &keys);
-        if let Some(compare) = &mut self.compare {
-            compare.place = place;
+        let at = compare.view.zip(compare.images.as_ref()).and_then(|((shown, dest), _)| {
+            in_rect(mouse, dest).then(|| {
+                let x = shown[0] + (mouse.0 - f64::from(dest[0])) / f64::from(dest[2].max(1)) * shown[2];
+                let y = shown[1] + (mouse.1 - f64::from(dest[1])) / f64::from(dest[3].max(1)) * shown[3];
+                format!("{}, {}  ·  ", x as u32, y as u32)
+            })
+        });
+        let status = format!("{}{zoom}", at.unwrap_or_default());
+        let sw = text.width(&status, small);
+        let keys_w = text.width(&keys, small);
+        if keys_w + sw + 3 * pad < canvas.width {
+            canvas.fill(canvas.width - sw - 2 * pad, fy + 1, sw + 2 * pad, foot_h - 1, MENU_COLOR);
+            text.draw(canvas, canvas.width - pad - sw, fy + (foot_h - small_line) / 2, small, HEAD_COLOR, &status);
         }
+        compare.drawn = drawn;
+    }
+
+    /// The bar along the top: the two, a way to swap them, the modes, the
+    /// zoom and a way out.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_compare_bar(&self, compare: &Compare, names: &[String; 2], canvas: &mut Canvas, text: &mut Text, px: u32, bar_h: i32, mouse: (f64, f64), drawn: &mut Vec<(Hit, [i32; 4])>) {
+        let pad = px as i32;
+        let line = Text::line_height(px);
+        let small = (px * 11 / 12).max(12);
+        canvas.fill(0, 0, canvas.width, bar_h, MENU_COLOR);
+        canvas.fill(0, bar_h - 1, canvas.width, 1, MENU_EDGE_COLOR);
+        let pill_h = line + pad / 3;
+        let py = (bar_h - pill_h) / 2;
+
+        // From the right: close, zoom, the modes.
+        let close = pill_h;
+        let mut right = canvas.width - pad - close;
+        let place = Button { x: right, y: py, width: close, height: close, command: Command::Compare };
+        draw::round_button(canvas, text, &place, commands::icons::X, px, in_rect(mouse, [right, py, close, close]), false, false);
+        drawn.push((Hit::Close, [right, py, close, close]));
+        let zoom = match compare.zoom {
+            0 => "Fit".to_string(),
+            z => format!("{}%", z * 100),
+        };
+        let item = Item::Pill { words: zoom, key: "z", on: compare.zoom > 0, hit: Hit::Zoom };
+        right -= pad / 2 + item.width(text, px);
+        item.draw(canvas, text, px, right, py, pill_h, mouse, drawn);
+        right -= pad;
+        canvas.fill(right, py + pad / 4, 1, pill_h - pad / 2, MENU_EDGE_COLOR);
+        let modes: Vec<Item> = Mode::ALL
+            .iter()
+            .enumerate()
+            .map(|(at, mode)| Item::Pill { words: mode.name().to_string(), key: ["1", "2", "3", "4", "5"][at], on: compare.mode == *mode, hit: Hit::Mode(*mode) })
+            .collect();
+        let modes_w: i32 = modes.iter().map(|item| item.width(text, px) + pad / 3).sum();
+        let mut x = right - pad - modes_w;
+        let modes_left = x;
+        for item in &modes {
+            x += item.draw(canvas, text, px, x, py, pill_h, mouse, drawn) + pad / 3;
+        }
+
+        // From the left: what this is, then the two.
+        let mut x = pad;
+        let title = format!("{}  Compare", commands::icons::EYE);
+        text.draw_strong(canvas, x, (bar_h - line) / 2, px, TEXT_COLOR, &title);
+        x += text.width_strong(&title, px) + pad * 3 / 2;
+        let images = compare.images.as_ref();
+        let meta = |which: usize| -> String {
+            let facts = compare.facts.as_ref().map(|facts| &facts[which]);
+            let format = facts.map_or(String::new(), |f| match f.quality {
+                Some(q) => format!("{} q{q}", f.format),
+                None => f.format.clone(),
+            });
+            let dims = images.map_or(String::new(), |images| format!("{}×{}", images[which].width, images[which].height));
+            [format, dims, meta::human_size(compare.bytes[which])].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
+        };
+        let change = (compare.bytes[1] as f64 / compare.bytes[0].max(1) as f64 - 1.0) * 100.0;
+        let change_words = if change.abs() < 0.5 { "same size".to_string() } else { format!("{change:+.0}%").replace('-', "−") };
+        let change_color = if change.abs() < 0.5 { DIM_TEXT_COLOR } else if change > 0.0 { MARK_COLOR } else { KEPT_COLOR };
+        // With little room, the names alone.
+        let full = |which: usize, text: &mut Text| text.width_strong(&names[which], px) + text.width(&meta(which), small) + pad * 3;
+        let wide = x + full(0, text) + full(1, text) + text.width(&change_words, small) + pad * 4 + pill_h < modes_left;
+        let chip = |canvas: &mut Canvas, text: &mut Text, x: i32, which: usize| -> i32 {
+            let badge = line - pad / 4;
+            let meta_words = if wide { meta(which) } else { String::new() };
+            let extra = if which == 1 && wide { text.width(&change_words, small) + pad * 3 / 4 } else { 0 };
+            let w = pad / 3 + badge + pad / 2 + text.width_strong(&names[which], px) + if wide { pad * 2 / 3 + text.width(&meta_words, small) } else { 0 } + extra + pad * 2 / 3;
+            canvas.round_fill(x, py, w, pill_h, pad / 2, 0x16171B, 256);
+            canvas.round_outline(x, py, w, pill_h, pad / 2, 1, MENU_EDGE_COLOR);
+            let bx = x + pad / 3;
+            canvas.round_fill(bx, py + (pill_h - badge) / 2, badge, badge, pad / 3, if which == 0 { accent() } else { SECOND_COLOR }, 256);
+            let letter = if which == 0 { "A" } else { "B" };
+            let lw = text.width_strong(letter, small);
+            text.draw_strong(canvas, bx + (badge - lw) / 2, py + (pill_h - Text::line_height(small)) / 2, small, 0xFFFFFF, letter);
+            let mut tx = bx + badge + pad / 2;
+            text.draw_strong(canvas, tx, py + (pill_h - line) / 2, px, TEXT_COLOR, &names[which]);
+            tx += text.width_strong(&names[which], px) + pad * 2 / 3;
+            if wide {
+                let sy = py + (pill_h - Text::line_height(small)) / 2;
+                text.draw(canvas, tx, sy, small, DIM_TEXT_COLOR, &meta_words);
+                tx += text.width(&meta_words, small) + pad * 3 / 4;
+                if which == 1 {
+                    text.draw(canvas, tx, sy, small, change_color, &change_words);
+                }
+            }
+            w
+        };
+        x += chip(canvas, text, x, 0) + pad / 2;
+        let place = Button { x, y: py, width: pill_h, height: pill_h, command: Command::Compare };
+        draw::round_button(canvas, text, &place, commands::icons::REPLACE, px, in_rect(mouse, [x, py, pill_h, pill_h]), false, false);
+        drawn.push((Hit::Swap, [x, py, pill_h, pill_h]));
+        x += pill_h + pad / 2;
+        chip(canvas, text, x, 1);
+    }
+}
+
+/// What the mode has to set, as a row of words and buttons.
+fn compare_tools(compare: &Compare) -> Vec<Item> {
+    {
+        let words = |words: &str| Item::Words(words.to_string(), DIM_TEXT_COLOR);
+        let dot = || Item::Words("·".to_string(), FAINT_TEXT_COLOR);
+        match compare.mode {
+            Mode::Swipe => vec![words("Move across the picture: the line follows"), dot(), Item::Pill { words: "Hold the line".into(), key: "l", on: compare.locked, hit: Hit::Lock }],
+            Mode::Side => vec![words("Side by side  ·  zoom and pan move both")],
+            Mode::Flicker => {
+                let mut row = vec![words("Every")];
+                for speed in SPEEDS {
+                    let label = if speed >= 1000 { format!("{} s", speed / 1000) } else { format!("{speed} ms") };
+                    row.push(Item::Pill { words: label, key: "", on: compare.speed == speed, hit: Hit::Speed(speed) });
+                }
+                let side = compare.flicker.map_or(0, |(side, _)| side);
+                row.extend([dot(), words("now"), Item::Badge(side), Item::Pill { words: if compare.paused { "Paused".into() } else { "Pause".into() }, key: "Space", on: compare.paused, hit: Hit::Pause }]);
+                row
+            }
+            Mode::Onion => vec![Item::Badge(0), Item::Slider(compare.onion), Item::Badge(1), Item::Words(format!("{}%", compare.onion), TEXT_COLOR)],
+            Mode::Difference if compare.images.is_some() && !compare.same_size() => vec![words("Different sizes  ·  no difference to show")],
+            Mode::Difference => {
+                let mut row = vec![words("Amplify")];
+                for amp in AMPS {
+                    row.push(Item::Pill { words: format!("×{amp}"), key: "", on: compare.amp == amp, hit: Hit::Amp(amp) });
+                }
+                row.push(dot());
+                row.push(Item::Pill { words: "Heat".into(), key: "", on: !compare.gray, hit: Hit::Gray(false) });
+                row.push(Item::Pill { words: "Gray".into(), key: "g", on: compare.gray, hit: Hit::Gray(true) });
+                row
+            }
+        }
+    }
+}
+
+impl App {
+    /// The numbers, set out as Inspect sets out its own.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_numbers(&self, compare: &Compare, names: &[String; 2], canvas: &mut Canvas, text: &mut Text, px: u32, [left, top, width, height]: [i32; 4], mouse: (f64, f64), drawn: &mut Vec<(Hit, [i32; 4])>) {
+        let pad = px as i32;
+        let line = Text::line_height(px);
+        let small = (px * 11 / 12).max(12);
+        let tiny = (px * 3 / 4).max(10);
+        let small_line = Text::line_height(small);
+        let tiny_line = Text::line_height(tiny);
+        canvas.fill(left, top, width, height, WELL);
+        canvas.fill(left, top, 1, height, MENU_EDGE_COLOR);
+        let x = left + pad * 5 / 4;
+        let w = width - pad * 5 / 2;
+        let mut y = top + pad;
+
+        // How near, as a number and on the scale.
+        text.draw(canvas, x, y, tiny, DIM_TEXT_COLOR, "SSIMULACRA2");
+        y += tiny_line + pad / 4;
+        let big = px * 2;
+        let (number, word, color) = match (&compare.score, compare.images.as_ref()) {
+            (Some(Some(score)), _) => (format!("{score:.1}"), verdict(*score).to_string(), verdict_color(*score)),
+            (_, Some(_)) if !compare.same_size() => ("—".to_string(), "different sizes".to_string(), DIM_TEXT_COLOR),
+            (Some(None), _) => ("—".to_string(), "no score".to_string(), DIM_TEXT_COLOR),
+            _ => ("…".to_string(), "scoring".to_string(), DIM_TEXT_COLOR),
+        };
+        text.draw_strong(canvas, x, y, big, TEXT_COLOR, &number);
+        let nw = text.width_strong(&number, big);
+        let ww = text.width(&word, small) + pad;
+        let wy = y + Text::line_height(big) - small_line - pad / 2;
+        canvas.round_fill(x + nw + pad * 2 / 3, wy - pad / 6, ww, small_line + pad / 3, (small_line + pad / 3) / 2, color, 46);
+        text.draw(canvas, x + nw + pad * 2 / 3 + pad / 2, wy, small, color, &word);
+        y += Text::line_height(big);
+        let (original, other) = if compare.original == compare.ids[0] { (&names[0], &names[1]) } else { (&names[1], &names[0]) };
+        text.draw(canvas, x, y, small, DIM_TEXT_COLOR, &format!("{other} against {original}"));
+        y += small_line + pad * 2 / 3;
+        // The scale: poor to 50, visible loss to 70, good, very good, and
+        // visually lossless from 90.
+        let thick = (pad / 3).max(4);
+        let bands = [(0.0, 50.0, 0x3A3C43), (50.0, 70.0, 0x4A4D55), (70.0, 80.0, 0x5F6B9E), (80.0, 90.0, 0x4E6BD0), (90.0, 100.0, accent())];
+        for (from, to, band) in bands {
+            let bx = x + (f64::from(w) * from / 100.0) as i32;
+            let bw = (f64::from(w) * (to - from) / 100.0) as i32 - 2;
+            canvas.fill(bx, y, bw, thick, band);
+        }
+        if let Some(Some(score)) = compare.score {
+            let mx = x + (f64::from(w) * score.clamp(0.0, 100.0) / 100.0) as i32;
+            canvas.round_fill(mx - 2, y - thick, 4, thick * 3, 2, color, 256);
+        }
+        y += thick + pad / 3;
+        for tick in [50, 70, 80, 90] {
+            let words = tick.to_string();
+            let tx = x + w * tick / 100 - text.width(&words, tiny) / 2;
+            text.draw(canvas, tx, y, tiny, FAINT_TEXT_COLOR, &words);
+        }
+        y += tiny_line + pad / 2;
+
+        let label_w = pad * 6;
+        let row = |canvas: &mut Canvas, text: &mut Text, y: &mut i32, label: &str, value: &str, note: &str| {
+            text.draw(canvas, x, *y, px, DIM_TEXT_COLOR, label);
+            text.draw(canvas, x + label_w, *y, px, TEXT_COLOR, value);
+            if !note.is_empty() {
+                let vw = text.width(value, px);
+                text.draw(canvas, x + label_w + vw + pad / 2, *y + (line - small_line) / 2, small, FAINT_TEXT_COLOR, note);
+            }
+            *y += line + pad / 4;
+        };
+
+        if let Some(stats) = &compare.stats {
+            y = section_head(canvas, text, px, x, y, w, "Measures");
+            let psnr = if stats.psnr.is_finite() { format!("{:.1} dB", stats.psnr) } else { "identical".to_string() };
+            row(canvas, text, &mut y, "PSNR", &psnr, "");
+            row(canvas, text, &mut y, "Changed", &format!("{:.1}% of pixels", stats.changed * 100.0), "Δ over 2");
+            row(canvas, text, &mut y, "Largest Δ", &format!("{} of 255", stats.most), "");
+            text.draw(canvas, x, y, px, DIM_TEXT_COLOR, "Mean Δ");
+            let top_mean = stats.mean.iter().copied().fold(0.0001, f64::max);
+            for (c, (name, ink)) in [("R", 0xE5484D), ("G", 0x30A46C), ("B", 0x3E63DD)].into_iter().enumerate() {
+                let ry = y + c as i32 * (small_line + pad / 6);
+                let bx = x + label_w;
+                text.draw(canvas, bx, ry, small, DIM_TEXT_COLOR, name);
+                let value = format!("{:.1}", stats.mean[c]);
+                let vw = text.width(&value, small);
+                let track = w - label_w - pad - vw - pad / 2;
+                let ty = ry + small_line / 2 - 2;
+                canvas.round_fill(bx + pad, ty, track, 4, 2, 0x2A2C33, 256);
+                canvas.round_fill(bx + pad, ty, ((f64::from(track) * stats.mean[c] / top_mean) as i32).max(4), 4, 2, ink, 256);
+                text.draw(canvas, x + w - vw, ry, small, TEXT_COLOR, &value);
+            }
+            y += 3 * (small_line + pad / 6) + pad / 4;
+
+            // How much each pixel moved, as bars: what is noise in gray,
+            // what counts as changed in amber.
+            y += pad / 2;
+            y = section_head(canvas, text, px, x, y, w, "How much each pixel moved");
+            let chart_h = pad * 4;
+            let gap = (pad / 3).max(3);
+            let bar_w = (w - gap * 7) / 8;
+            let top_share = stats.hist.iter().copied().fold(0.0001, f64::max);
+            for (at, share) in stats.hist.iter().enumerate() {
+                let bx = x + at as i32 * (bar_w + gap);
+                let bh = ((share / top_share).sqrt() * f64::from(chart_h - tiny_line)).round() as i32;
+                let bh = if *share > 0.0 { bh.max(2) } else { 0 };
+                canvas.round_fill(bx, y + chart_h - bh, bar_w, bh, 2, if at < 2 { 0x4A4D55 } else { MARK_COLOR }, 256);
+                let pct = match share * 100.0 {
+                    p if p >= 10.0 => format!("{p:.0}%"),
+                    p if p >= 0.1 => format!("{p:.1}%"),
+                    p if p > 0.0 => "<0.1".to_string(),
+                    _ => String::new(),
+                };
+                let pw = text.width(&pct, tiny);
+                text.draw(canvas, bx + (bar_w - pw) / 2, y + chart_h - bh - tiny_line, tiny, DIM_TEXT_COLOR, &pct);
+                let lw = text.width(BUCKETS[at], tiny);
+                text.draw(canvas, bx + (bar_w - lw) / 2, y + chart_h + pad / 4, tiny, FAINT_TEXT_COLOR, BUCKETS[at]);
+            }
+            canvas.fill(x, y + chart_h, w, 1, MENU_EDGE_COLOR);
+            y += chart_h + tiny_line + pad / 2;
+
+            // Where most: a click goes there.
+            if !stats.hots.is_empty() {
+                y += pad / 2;
+                y = section_head(canvas, text, px, x, y, w, "Hotspots");
+                for (at, hot) in stats.hots.iter().enumerate() {
+                    let rh = line + pad / 3;
+                    let rect = [x - pad / 3, y, w + pad * 2 / 3, rh];
+                    let on = compare.hot == Some(at);
+                    if on || in_rect(mouse, rect) {
+                        canvas.round_fill(rect[0], rect[1], rect[2], rect[3], pad / 3, 0x24262C, 256);
+                    }
+                    if on {
+                        canvas.round_outline(rect[0], rect[1], rect[2], rect[3], pad / 3, 1, accent());
+                    }
+                    let badge = small_line;
+                    canvas.round_fill(x, y + (rh - badge) / 2, badge, badge, pad / 4, HOT_COLOR, 256);
+                    let n = (at + 1).to_string();
+                    let nw = text.width_strong(&n, small);
+                    text.draw_strong(canvas, x + (badge - nw) / 2, y + (rh - small_line) / 2, small, 0x161616, &n);
+                    text.draw(canvas, x + badge + pad / 2, y + (rh - line) / 2, px, TEXT_COLOR, &hot.name);
+                    let nw = text.width(&hot.name, px);
+                    text.draw(canvas, x + badge + pad + nw, y + (rh - small_line) / 2, small, FAINT_TEXT_COLOR, &format!("{}, {}", hot.at.0, hot.at.1));
+                    let mean = format!("Δ {:.1}", hot.mean);
+                    let mw = text.width(&mean, small);
+                    text.draw(canvas, x + w - mw, y + (rh - small_line) / 2, small, DIM_TEXT_COLOR, &mean);
+                    drawn.push((Hit::Hot(at), rect));
+                    y += rh + pad / 6;
+                }
+            }
+        }
+
+        // What each file is, side by side.
+        if let (Some(facts), Some(images)) = (&compare.facts, &compare.images) {
+            y += pad / 2;
+            y = section_head(canvas, text, px, x, y, w, "Files");
+            let col = (w - label_w) / 2;
+            for which in 0..2 {
+                let cx = x + label_w + which as i32 * col;
+                canvas.round_fill(cx, y + small_line / 2 - 3, 7, 7, 2, if which == 0 { accent() } else { SECOND_COLOR }, 256);
+                let name = clip_to(text, &names[which], small, col - pad);
+                text.draw(canvas, cx + pad * 2 / 3, y, small, DIM_TEXT_COLOR, &name);
+            }
+            y += small_line + pad / 4;
+            let pixels = |which: usize| (f64::from(images[which].width) * f64::from(images[which].height)).max(1.0);
+            let rows: Vec<(&str, [String; 2])> = vec![
+                ("Format", [facts[0].format.clone(), facts[1].format.clone()]),
+                ("Quality", [0, 1].map(|i| facts[i].quality.map_or("—".to_string(), |q| q.to_string()))),
+                ("Chroma", [0, 1].map(|i| facts[i].chroma.unwrap_or("—").to_string())),
+                ("On disk", [meta::human_size(facts[0].bytes), meta::human_size(facts[1].bytes)]),
+                ("Bits / pixel", [0, 1].map(|i| format!("{:.2}", facts[i].bytes as f64 * 8.0 / pixels(i)))),
+                ("Size", [0, 1].map(|i| format!("{}×{}", images[i].width, images[i].height))),
+                ("Profile", [0, 1].map(|i| facts[i].profile.clone().unwrap_or_else(|| "none".to_string()))),
+            ];
+            for (label, values) in rows {
+                text.draw(canvas, x, y, small, DIM_TEXT_COLOR, label);
+                let differ = values[0] != values[1];
+                for (which, value) in values.iter().enumerate() {
+                    let cx = x + label_w + which as i32 * col;
+                    let ink = if differ { TEXT_COLOR } else { HEAD_COLOR };
+                    let value = clip_to(text, value, small, col - pad / 2);
+                    text.draw(canvas, cx, y, small, ink, &value);
+                }
+                y += small_line + pad / 4;
+            }
+        }
+
+        // Ways to take the numbers away with you.
+        y += pad / 2;
+        let mut bx = x;
+        for (words, hit) in [("Copy the numbers", Hit::Copy), ("Save the difference", Hit::Save)] {
+            let item = Item::Pill { words: words.into(), key: "", on: false, hit };
+            if y + line < top + height {
+                bx += item.draw(canvas, text, px, bx, y, line + pad / 3, mouse, drawn) + pad / 2;
+            }
+        }
+    }
+}
+
+/// Draws the two pictures as the mode has them into `place`, with their
+/// names and the hotspots when the UI is up.
+#[allow(clippy::too_many_arguments)]
+fn draw_pictures(compare: &mut Compare, names: &[String; 2], canvas: &mut Canvas, text: &mut Text, px: u32, place: [i32; 4], mouse: (f64, f64), chrome: bool) {
+    let pad = px as i32;
+    let small = (px * 11 / 12).max(12);
+    let small_line = Text::line_height(small);
+    compare.place = place;
+    let Some(images) = compare.images.clone() else {
+        let words = compare.failed.clone().map_or("Reading…".to_string(), |error| format!("Not readable · {error}"));
+        text.draw(canvas, place[0] + pad, place[1] + pad, px, DIM_TEXT_COLOR, &words);
+        return;
+    };
+    let size = (f64::from(images[0].width), f64::from(images[0].height));
+    let blit = |canvas: &mut Canvas, frame: &Frame, dest: [i32; 4]| canvas.paste_from(dest[0], dest[1], dest[2], dest[3], &frame.pixels, frame.width as i32);
+    let tag = |canvas: &mut Canvas, text: &mut Text, which: usize, box_: [i32; 4], right: bool| {
+        if !chrome {
+            return;
+        }
+        let words = format!("{}  ·  {}", if which == 0 { "A" } else { "B" }, names[which]);
+        let w = text.width(&words, small) + pad + pad;
+        let x = if right { box_[0] + box_[2] - w - pad / 2 } else { box_[0] + pad / 2 };
+        let y = box_[1] + box_[3] - small_line - pad;
+        canvas.round_fill(x, y, w, small_line + pad / 2, pad / 3, 0x0C0C0C, 190);
+        canvas.round_fill(x + pad / 2, y + (small_line + pad / 2) / 2 - 3, 7, 7, 2, if which == 0 { accent() } else { SECOND_COLOR }, 256);
+        text.draw(canvas, x + pad + pad / 4, y + pad / 4, small, TEXT_COLOR, &words);
+    };
+
+    if compare.mode == Mode::Side {
+        // Beside each other, or one over the other, whichever shows them larger.
+        let gap = pad / 2;
+        let across = [place[0], place[1], (place[2] - gap) / 2, place[3]];
+        let down = [place[0], place[1], place[2], (place[3] - gap) / 2];
+        let fit = |b: [i32; 4]| (f64::from(b[2]) / size.0).min(f64::from(b[3]) / size.1);
+        let (first, second) = if fit(across) >= fit(down) {
+            (across, [place[0] + across[2] + gap, place[1], across[2], place[3]])
+        } else {
+            (down, [place[0], place[1] + down[3] + gap, place[2], down[3]])
+        };
+        let (shown, dest) = shown_region(size, first, compare.zoom, compare.center);
+        let (_, dest2) = shown_region(size, second, compare.zoom, compare.center);
+        if let Some(frame) = compare.layer(0, &images[0], shown, (dest[2], dest[3]), compare.zoom) {
+            blit(canvas, &frame, dest);
+        }
+        if let Some(frame) = compare.layer(1, &images[1], compare.second_shown(shown), (dest2[2], dest2[3]), compare.zoom) {
+            blit(canvas, &frame, dest2);
+        }
+        compare.view = Some((shown, dest));
+        if chrome {
+            draw_hots(compare, canvas, text, px, shown, dest);
+            draw_hots(compare, canvas, text, px, shown, dest2);
+        }
+        tag(canvas, text, 0, dest, false);
+        tag(canvas, text, 1, dest2, false);
+        return;
+    }
+
+    let (shown, dest) = shown_region(size, place, compare.zoom, compare.center);
+    compare.view = Some((shown, dest));
+    let frame_size = (dest[2], dest[3]);
+    let first = |compare: &Compare| compare.layer(0, &images[0], shown, frame_size, compare.zoom);
+    let second = |compare: &Compare| compare.layer(1, &images[1], compare.second_shown(shown), frame_size, compare.zoom);
+    let mut tags: Vec<(usize, bool)> = Vec::new();
+    match compare.mode {
+        _ if compare.holding => {
+            if let Some(frame) = first(compare) {
+                blit(canvas, &frame, dest);
+            }
+            tags.push((0, false));
+        }
+        Mode::Flicker => {
+            let side = compare.flicker.map_or(0, |(side, _)| side);
+            if let Some(frame) = if side == 0 { first(compare) } else { second(compare) } {
+                blit(canvas, &frame, dest);
+            }
+            tags.push((side, side == 1));
+        }
+        Mode::Onion => {
+            if let (Some(a), Some(b)) = (first(compare), second(compare)) {
+                let amount = compare.onion * 256 / 100;
+                let mixed: Vec<u32> = a.pixels.iter().zip(&b.pixels).map(|(p, q)| ui::mix(*p, *q, amount)).collect();
+                canvas.paste_from(dest[0], dest[1], dest[2], dest[3], &mixed, a.width as i32);
+            }
+            tags.extend([(0, false), (1, true)]);
+        }
+        Mode::Difference => match compare.difference_now().cloned() {
+            Some(image) => {
+                let look = 2 + compare.amp * 2 + u32::from(compare.gray);
+                if let Some(frame) = compare.layer(look, &image, shown, frame_size, compare.zoom) {
+                    blit(canvas, &frame, dest);
+                }
+            }
+            None => {
+                let words = if compare.same_size() { "Working out where they differ…" } else { "Different sizes  ·  no difference to show" };
+                let w = text.width(words, px);
+                text.draw(canvas, place[0] + (place[2] - w) / 2, place[1] + place[3] / 2, px, DIM_TEXT_COLOR, words);
+            }
+        },
+        // The swipe: the second whole, the first laid over it left of the
+        // divider, which follows the pointer unless held.
+        _ => {
+            if !compare.locked && in_rect(mouse, dest) {
+                compare.split = ((mouse.0 - f64::from(dest[0])) / f64::from(dest[2].max(1))).clamp(0.0, 1.0);
+            }
+            let split = dest[0] + (compare.split * f64::from(dest[2])) as i32;
+            if let Some(frame) = second(compare) {
+                blit(canvas, &frame, dest);
+            }
+            if let Some(frame) = first(compare) {
+                canvas.paste_from(dest[0], dest[1], split - dest[0], dest[3], &frame.pixels, frame.width as i32);
+            }
+            canvas.fill(split - 1, dest[1], 2, dest[3], TEXT_COLOR);
+            if chrome {
+                let knob = pad * 2;
+                let ky = dest[1] + dest[3] / 2 - knob / 2;
+                canvas.soft_shadow(split - knob / 2, ky, knob, knob, knob / 2, pad / 2);
+                canvas.round_fill(split - knob / 2, ky, knob, knob, knob / 2, if compare.locked { accent() } else { TEXT_COLOR }, 256);
+                let arrows = format!("{}{}", commands::icons::ARROW_LEFT, commands::icons::ARROW_RIGHT);
+                let aw = text.width(&arrows, small);
+                text.draw(canvas, split - aw / 2, ky + (knob - small_line) / 2, small, if compare.locked { on_accent() } else { 0x161616 }, &arrows);
+            }
+            tags.extend([(0, false), (1, true)]);
+        }
+    }
+    if chrome {
+        draw_hots(compare, canvas, text, px, shown, dest);
+    }
+    for (which, right) in tags {
+        tag(canvas, text, which, dest, right);
+    }
+    if chrome && compare.zoom > 0 {
+        let words = "click again · whole picture";
+        let w = text.width(words, small) + pad;
+        canvas.round_fill(place[0] + place[2] - w - pad / 2, place[1] + pad / 2, w, small_line + pad / 2, pad / 3, 0x0C0C0C, 190);
+        text.draw(canvas, place[0] + place[2] - w, place[1] + pad / 2 + pad / 4, small, HEAD_COLOR, words);
+    }
+}
+
+/// The hotspots, outlined where they are in the part shown.
+fn draw_hots(compare: &Compare, canvas: &mut Canvas, text: &mut Text, px: u32, shown: [f64; 4], dest: [i32; 4]) {
+    let Some(stats) = compare.stats.as_ref().filter(|_| compare.show_hot) else { return };
+    let small = (px * 11 / 12).max(12);
+    let small_line = Text::line_height(small);
+    let (kx, ky) = (f64::from(dest[2]) / shown[2], f64::from(dest[3]) / shown[3]);
+    for (at, hot) in stats.hots.iter().enumerate() {
+        let [x, y, w, h] = hot.rect.map(f64::from);
+        let left = (f64::from(dest[0]) + (x - shown[0]) * kx) as i32;
+        let top = (f64::from(dest[1]) + (y - shown[1]) * ky) as i32;
+        let right = (f64::from(dest[0]) + (x + w - shown[0]) * kx) as i32;
+        let bottom = (f64::from(dest[1]) + (y + h - shown[1]) * ky) as i32;
+        let (l, t) = (left.max(dest[0]), top.max(dest[1]));
+        let (r, b) = (right.min(dest[0] + dest[2]), bottom.min(dest[1] + dest[3]));
+        if r - l < 4 || b - t < 4 {
+            continue;
+        }
+        let ink = if compare.hot == Some(at) { TEXT_COLOR } else { HOT_COLOR };
+        canvas.fill(l, t, r - l, 2, ink);
+        canvas.fill(l, b - 2, r - l, 2, ink);
+        canvas.fill(l, t, 2, b - t, ink);
+        canvas.fill(r - 2, t, 2, b - t, ink);
+        let n = (at + 1).to_string();
+        let badge = small_line;
+        canvas.fill(l, t, badge, badge, ink);
+        let nw = text.width_strong(&n, small);
+        text.draw_strong(canvas, l + (badge - nw) / 2, t, small, 0x161616, &n);
+    }
+}
+
+/// A word cut short with an ellipsis to fit.
+fn clip_to(text: &mut Text, words: &str, px: u32, width: i32) -> String {
+    if text.width(words, px) <= width {
+        return words.to_string();
+    }
+    let mut kept: String = words.to_string();
+    while !kept.is_empty() && text.width(&format!("{kept}…"), px) > width {
+        kept.pop();
+    }
+    format!("{kept}…")
+}
+
+fn verdict_color(score: f64) -> u32 {
+    match score {
+        s if s >= 90.0 => accent_soft(),
+        s if s >= 70.0 => KEPT_COLOR,
+        s if s >= 50.0 => MARK_COLOR,
+        _ => 0xFFA057,
+    }
+}
+
+/// One thing in a row of the bar or the tools: words, a button, a badge
+/// for one of the two, the fade's slider.
+enum Item {
+    Words(String, u32),
+    Pill { words: String, key: &'static str, on: bool, hit: Hit },
+    Badge(usize),
+    Slider(u32),
+}
+
+impl Item {
+    fn width(&self, text: &mut Text, px: u32) -> i32 {
+        let pad = px as i32;
+        let small = (px * 11 / 12).max(12);
+        let key_px = (px * 3 / 4).max(10);
+        match self {
+            Item::Words(words, _) => text.width(words, small),
+            Item::Pill { words, key, .. } => text.width(words, small) + pad * 3 / 2 + if key.is_empty() { 0 } else { pad / 2 + text.width(key, key_px) },
+            Item::Badge(_) => Text::line_height(small) + 2,
+            Item::Slider(_) => pad * 16,
+        }
+    }
+
+    /// Draws it with its left at `x`, `h` tall; returns its width.
+    #[allow(clippy::too_many_arguments)]
+    fn draw(&self, canvas: &mut Canvas, text: &mut Text, px: u32, x: i32, y: i32, h: i32, mouse: (f64, f64), drawn: &mut Vec<(Hit, [i32; 4])>) -> i32 {
+        let pad = px as i32;
+        let small = (px * 11 / 12).max(12);
+        let small_line = Text::line_height(small);
+        let key_px = (px * 3 / 4).max(10);
+        let w = self.width(text, px);
+        match self {
+            Item::Words(words, color) => text.draw(canvas, x, y + (h - small_line) / 2, small, *color, words),
+            Item::Pill { words, key, on, hit } => {
+                let hovered = in_rect(mouse, [x, y, w, h]);
+                let fill = if *on { accent() } else if hovered { PLACEHOLDER_COLOR } else { 0x181818 };
+                canvas.round_fill(x, y, w, h, h / 2, fill, 256);
+                if !on {
+                    canvas.round_outline(x, y, w, h, h / 2, 1, if hovered { KEY_EDGE_COLOR } else { MENU_EDGE_COLOR });
+                }
+                text.draw(canvas, x + pad * 3 / 4, y + (h - small_line) / 2, small, if *on { on_accent() } else { TEXT_COLOR }, words);
+                if !key.is_empty() {
+                    let kx = x + pad * 3 / 4 + text.width(words, small) + pad / 2;
+                    text.draw(canvas, kx, y + (h - Text::line_height(key_px)) / 2, key_px, if *on { row_text(true).1 } else { DIM_TEXT_COLOR }, key);
+                }
+                drawn.push((*hit, [x, y, w, h]));
+            }
+            Item::Badge(which) => {
+                let b = Text::line_height(small) + 2;
+                canvas.round_fill(x, y + (h - b) / 2, b, b, pad / 3, if *which == 0 { accent() } else { SECOND_COLOR }, 256);
+                let letter = if *which == 0 { "A" } else { "B" };
+                let lw = text.width_strong(letter, small);
+                text.draw_strong(canvas, x + (b - lw) / 2, y + (h - small_line) / 2, small, 0xFFFFFF, letter);
+            }
+            Item::Slider(value) => {
+                let thick = (pad / 4).max(3);
+                let ty = y + h / 2 - thick / 2;
+                let filled = w * *value as i32 / 100;
+                canvas.round_fill(x, ty, w, thick, thick / 2, 0x3A3A3A, 256);
+                canvas.round_fill(x, ty, filled.max(thick), thick, thick / 2, accent(), 256);
+                let knob = thick * 3;
+                canvas.round_fill(x + filled - knob / 2, y + h / 2 - knob / 2, knob, knob, knob / 2, TEXT_COLOR, 256);
+                drawn.push((Hit::Onion([x, x + w]), [x - knob, y, w + 2 * knob, h]));
+            }
+        }
+        w
     }
 }
 
@@ -327,12 +1571,56 @@ impl App {
     /// next turn is, for the event loop to wake for.
     pub(super) fn tend_flicker(&mut self, now: Instant) -> Option<Instant> {
         let compare = self.compare.as_mut()?;
+        if compare.paused || compare.mode != Mode::Flicker {
+            return None;
+        }
+        let speed = Duration::from_millis(compare.speed);
         let (side, due) = compare.flicker.as_mut()?;
         if *due <= now {
             *side = 1 - *side;
-            *due = now + FLICKER;
+            *due = now + speed;
             self.redraw();
         }
         self.compare.as_ref()?.flicker.map(|(_, due)| due)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_jpeg_tells_its_quality_and_chroma() {
+        let image = RgbImage::from_fn(64, 48, |x, y| image::Rgb([(x * 4) as u8, (y * 5) as u8, ((x + y) * 2) as u8]));
+        for quality in [30u8, 50, 75, 90] {
+            let mut bytes = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, quality).encode_image(&image).unwrap();
+            let (found, chroma) = jpeg_facts(&bytes);
+            let found = found.unwrap();
+            assert!(found.abs_diff(u32::from(quality)) <= 2, "quality {quality} read as {found}");
+            assert!(chroma.is_some());
+        }
+        assert_eq!(jpeg_facts(b"not a jpeg"), (None, None));
+    }
+
+    #[test]
+    fn stats_count_what_changed_and_where() {
+        let a = RgbImage::from_pixel(80, 40, image::Rgb([100, 100, 100]));
+        let mut b = a.clone();
+        // A block in the top right moved by 40; a pixel elsewhere by 1.
+        for y in 0..10 {
+            for x in 70..80 {
+                b.put_pixel(x, y, image::Rgb([140, 100, 100]));
+            }
+        }
+        b.put_pixel(0, 39, image::Rgb([101, 100, 100]));
+        let stats = Stats::of(&a, &b);
+        assert_eq!(stats.most, 40);
+        assert!((stats.changed - 100.0 / 3200.0).abs() < 1e-9);
+        assert!((stats.hist[6] - 100.0 / 3200.0).abs() < 1e-9);
+        assert!((stats.hist[1] - 1.0 / 3200.0).abs() < 1e-9);
+        assert_eq!(stats.hots[0].name, "Top right");
+        assert!(stats.psnr.is_finite());
+        assert!(Stats::of(&a, &a).psnr.is_infinite());
     }
 }
