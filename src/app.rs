@@ -1389,7 +1389,7 @@ pub struct App {
     /// Videos looped on their own, from their row in the file list.
     looped: HashSet<usize>,
     /// What is being held down over a video, and how strong the loupe is
-    /// while `v` is held for one.
+    /// while `O` is held for one.
     /// Whether the video that was on view plays on in its cell while the
     /// grid is up, and its picture there.
     pip: bool,
@@ -3867,7 +3867,8 @@ impl App {
         }
         match key {
             Key::Named(NamedKey::Space) => self.end_hold(true),
-            Key::Character("v") if self.loupe.take().is_some() => {
+            // Shift may be let go first, so either letter ends it.
+            Key::Character("O" | "o") if self.loupe.take().is_some() => {
                 self.request();
                 self.redraw();
             }
@@ -3875,7 +3876,7 @@ impl App {
         }
     }
 
-    /// The loupe: while `v` is held, a round glass under the pointer shows
+    /// The loupe: while `O` is held, a round glass under the pointer shows
     /// what is there larger. Of a picture it shows the picture's own
     /// pixels, one to one or twice the size it is on screen, whichever is
     /// more; of a video, what is on screen at twice the size. The wheel

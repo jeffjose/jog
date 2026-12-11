@@ -126,8 +126,9 @@ impl App {
                 return;
             }
         }
-        // `v` held is the loupe, there until the key is let go.
-        if matches!(key, Key::Character("v")) && self.modifiers.is_empty() {
+        // `O` held is the loupe, there until the key is let go.
+        let only_shift = !(self.modifiers.control_key() || self.modifiers.alt_key() || self.modifiers.super_key());
+        if matches!(key, Key::Character("O")) && only_shift {
             if !repeat {
                 self.loupe = Some(1.0);
                 self.request();

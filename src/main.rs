@@ -279,7 +279,7 @@ fn main() -> ExitCode {
         let _ = proxy.send_event(Event::Loaded(loader::Job::Fitted(playlist.start)));
     }
 
-    let (watch, filter, choosing, edit) = (options.watch, options.filter.clone(), !options.sessions.is_empty(), options.edit);
+    let (watch, filter, choosing, edit, compare) = (options.watch, options.filter.clone(), !options.sessions.is_empty(), options.edit, options.compare);
     let benchmark = options.benchmark;
     let mut app = App::new(options, files, playlist.start, loader, proxy, cwd);
     if let Some(scan) = scanning {
@@ -302,6 +302,11 @@ fn main() -> ExitCode {
     // --edit: the first picture opens in Edit once it is loaded.
     if edit {
         app.edit_on_open();
+    }
+    // --compare: the two pictures, side by side from the first frame.
+    if compare && !app.compare_on_open() {
+        eprintln!("jog: --compare takes two pictures");
+        return ExitCode::FAILURE;
     }
     // With sessions to choose from, they are what is shown first.
     if choosing {

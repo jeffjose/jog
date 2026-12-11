@@ -61,6 +61,7 @@ pub const TOPICS: &[(&str, &str, &str)] = &[
                              jog --filter 'beach #video | sunset'
       --edit                 open the first picture in Edit (e), to draw on,
                              crop and save; for a video, nothing
+      --compare              open in Compare: jog --compare a.png b.png
       --watch                add files as they appear in the directories, and
                              drop those that go (W turns it on and off)"),
     ("sessions", "Sessions", "
@@ -108,7 +109,7 @@ pub const TOPICS: &[(&str, &str, &str)] = &[
                              the picture first, compared and scored; it opens
                              on the format chosen last
   File > Convert to ...      in one click; a video's progress toast has Cancel
-  Compare (File menu)        two pictures, one over the other; d shows where
+  v                          Compare: two pictures, one over the other; d shows where
                              they differ, bright on black"),
     ("video", "Videos", "
 Videos (mp4, mkv, webm and so on; needs libmpv) play in place, picking up
@@ -257,7 +258,7 @@ Workspaces are folders with names, set in the config file:
   ( / )                      rotate              _ |           flip, mirror
   [ / ]                      slower / faster     \\             normal speed
   f fullscreen  t filmstrip  i info  e EXIF  a actions  o pointer
-  v held                     a loupe under the pointer: the wheel makes it stronger
+  O held                     a loupe under the pointer: the wheel makes it stronger
   p                          file list down the side; click a name to go to it
                              with it up, / or its magnifying glass searches
                              in it: the list narrows as you type
@@ -421,6 +422,8 @@ pub struct Options {
     pub watch: bool,
     /// Whether the first picture opens in Edit.
     pub edit: bool,
+    /// Whether jog opens in Compare.
+    pub compare: bool,
     /// What to narrow the list to from the start, as typed in the find box.
     pub filter: Option<String>,
     /// What coming back to what was opened does, if it was said.
@@ -702,6 +705,7 @@ fn parse_with(
         gpu_video: true,
         watch: false,
         edit: false,
+        compare: false,
         filter: None,
         start: None,
         workspaces: Vec::new(),
@@ -954,6 +958,7 @@ fn apply(
             options.info_filters.push(value()?);
         }
         "watch" => options.watch = true,
+        "compare" => options.compare = true,
         "edit" => options.edit = true,
         "positions" => options.resume = true,
         "no-positions" => options.resume = false,

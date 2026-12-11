@@ -80,13 +80,17 @@ pub struct Compare {
 }
 
 impl App {
-    /// Compares the two marked, or the one marked and the one on view.
+    /// Compares the two marked, or the one marked and the one on view; or,
+    /// with none marked, the only two pictures listed.
     pub(super) fn open_compare(&mut self) {
         let here = self.list[self.focus()];
         let marked: Vec<usize> = self.list.iter().copied().filter(|id| self.marks.contains(id)).collect();
-        let ids = match marked.as_slice() {
-            [a, b] => [*a, *b],
-            [one] if *one != here => [*one, here],
+        // Two pictures listed and none marked: those two, nothing to ask.
+        let pictures: Vec<usize> = self.list.iter().copied().filter(|id| !files::is_video(&self.files[*id])).collect();
+        let ids = match (marked.as_slice(), pictures.as_slice()) {
+            ([a, b], _) => [*a, *b],
+            ([one], _) if *one != here => [*one, here],
+            ([], [a, b]) => [*a, *b],
             _ => return self.toast("Mark one or two pictures (x)"),
         };
         if ids.iter().any(|id| files::is_video(&self.files[*id])) {
@@ -123,6 +127,12 @@ impl App {
         self.compare = Some(Compare { ticket, showing_delta: false, flicker: None, delta: None, ids, images: None, failed: None, score: None, original, zoom: 0, center: (0.5, 0.5), place: [0; 4] });
         self.menu = None;
         self.redraw();
+    }
+
+    /// --compare: opens in Compare, when there is a pair to compare.
+    pub fn compare_on_open(&mut self) -> bool {
+        self.open_compare();
+        self.compare.is_some()
     }
 
     pub(super) fn compare_loaded(&mut self, ticket: u64, images: Result<[Arc<RgbImage>; 2], String>) {

@@ -222,8 +222,8 @@ pub enum Command {
     ConvertPanel,
     /// Convert the target videos by ffmpeg.
     ConvertVideo(Target),
-    /// Compare two pictures: the two marked, or the one marked and the one
-    /// on view.
+    /// Compare two pictures: the two marked, the one marked and the one
+    /// on view, or the only two listed.
     Compare,
     PlayPause,
     SeekForward,
@@ -361,6 +361,7 @@ pub fn for_key(key: Key<&str>, modifiers: ModifiersState, numpad: bool) -> Optio
             "f" => ToggleFullscreen,
             "t" => ToggleFilmstrip,
             "D" => Delete,
+            "v" => Compare,
             "o" if modifiers.control_key() => TravelBack,
             // Inspect, as a browser opens its developer tools.
             "I" | "i" if modifiers.control_key() && modifiers.shift_key() => Inspect,
@@ -906,7 +907,7 @@ const FILE: &[Option<MenuItem>] = &[
     item("Move to…", "", Command::MoveToAsk),
     item("Rename", "F2", Command::Rename),
     item("Cancel the encode", "", Command::CancelEncode),
-    image_item("Compare with marked", "", Command::Compare),
+    image_item("Compare", "v", Command::Compare),
     item("Inspect metadata", "F3", Command::Inspect),
     image_item("Save a copy", "S", Command::Save),
     video_item("Save this frame", "S", Command::Save),
@@ -1177,7 +1178,7 @@ pub const MARK_MENU: &[Option<MenuItem>] = &[
     None,
     item("Convert…", "K", Command::ConvertPanel),
     submenu("Convert to", CONVERT_PICTURE, Applies::Images),
-    image_item("Compare the two", "", Command::Compare),
+    image_item("Compare the two", "v", Command::Compare),
     None,
     item("Move to trash", "Ctrl+Del", Command::Trash),
     item("Delete…", "D", Command::Delete),
@@ -1302,7 +1303,7 @@ pub const HELP: &[&[(&str, &[(&str, &str)])]] = &[
             &[
                 ("+  -", "Zoom in / out"),
                 ("0  *  F", "Fit / actual size / fill"),
-                ("v  Wheel", "Loupe while held; wheel, its strength"),
+                ("O  Wheel", "Loupe while held; wheel, its strength"),
                 ("Z", "Small images: fit or actual size"),
                 ("H", "Ultra HDR: SDR, HDR, gain map"),
                 ("k", "Keep zoom between files"),
@@ -1353,6 +1354,7 @@ pub const HELP: &[&[(&str, &[(&str, &str)])]] = &[
                 ("Y", "Copy for the shell: /dir/img-{1,5}.jpg"),
                 ("F2", "Rename, or move: a path such as /tmp/a.png"),
                 ("K", "Convert: sizes first, a frame to compare"),
+                ("v", "Compare: the two marked, or the only two"),
                 ("N", "Activity: conversions and messages"),
                 ("e", "Edit: draw, blur, crop, redact…; Ctrl+S saves"),
                 ("u", "Undo copy, move, rename or an edit saved over"),
