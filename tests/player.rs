@@ -163,7 +163,7 @@ fn a_video_zooms_with_plus_and_minus_and_ctrl_with_the_wheel() {
             .env("JOG_CONFIG", "/dev/null")
             .env("JOG_STATE", dir.join(format!("state-{name}")))
             .env("JOG_SNAPSHOT", &out)
-            .env("JOG_SNAPSHOT_KEYS", format!("{{Move:320,200}}{keys}{{Wait}}"))
+            .env("JOG_SNAPSHOT_KEYS", format!("{{Move:320,200}}{{Wait}}{keys}{{Wait}}"))
             .env("JOG_SNAPSHOT_WAIT", "800")
             .output()
             .expect("jog runs");
