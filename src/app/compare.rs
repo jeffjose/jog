@@ -979,15 +979,31 @@ impl App {
         self.redraw();
     }
 
-    pub(super) fn compare_key(&mut self, key: Key<&str>) {
+    /// A key with Compare up: its own first; then the app's, where it
+    /// makes sense with Compare over everything; the rest said to be off.
+    pub(super) fn compare_keys(&mut self, key: Key<&str>, numpad: bool, event_loop: &ActiveEventLoop) {
+        if self.compare_key(key.clone()) {
+            return;
+        }
+        let Some(command) = commands::for_key(key, self.modifiers, numpad) else { return };
+        if passes_compare(&command) {
+            self.execute(command, event_loop);
+        } else {
+            self.toast("Not in Compare  ·  Esc first");
+        }
+    }
+
+    /// Compare's own keys; whether the key was one.
+    pub(super) fn compare_key(&mut self, key: Key<&str>) -> bool {
         let shift = self.modifiers.shift_key();
         let (glide, mouse) = (self.options.animations, self.mouse);
-        let Some(compare) = &mut self.compare else { return };
+        let Some(compare) = &mut self.compare else { return false };
         let hots = compare.stats.as_ref().map_or(0, |stats| stats.hots.len());
         match key {
             // With the UI away, Esc brings it back first.
             Key::Named(NamedKey::Escape) if !compare.chrome => compare.chrome = true,
-            Key::Named(NamedKey::Escape) | Key::Character("q") => self.compare = None,
+            // v again, as Esc and q, back to the pictures.
+            Key::Named(NamedKey::Escape) | Key::Character("q" | "v") => self.compare = None,
             Key::Character(digit @ ("1" | "2" | "3" | "4" | "5")) => {
                 let at = digit.parse::<usize>().unwrap_or(1) - 1;
                 compare.set_mode(Mode::ALL[at]);
@@ -1031,7 +1047,8 @@ impl App {
                     None if forward => 0,
                     None => hots - 1,
                 };
-                return self.go_to_hot(next);
+                self.go_to_hot(next);
+                return true;
             }
             // Less and more of whatever the mode has to set, else zoom.
             Key::Character(sign @ ("-" | "+" | "=")) => {
@@ -1059,17 +1076,35 @@ impl App {
                 compare.chrome = !compare.chrome;
                 if !compare.chrome {
                     self.redraw();
-                    return self.toast("u · the UI back");
+                    self.toast("u · the UI back");
+                    return true;
                 }
             }
-            Key::Character("c") => {
-                let Some(names) = self.compare_names() else { return };
-                let Some(compare) = &self.compare else { return };
-                let words = compare.summary(&names);
+            // The numbers; and as the app has them, the paths, of both.
+            Key::Character(which @ ("c" | "C" | "Y")) => {
+                let paths = compare.ids.map(|id| self.files[id].clone());
+                let words = match which {
+                    "c" => {
+                        let Some(names) = self.compare_names() else { return true };
+                        let Some(compare) = &self.compare else { return true };
+                        compare.summary(&names)
+                    }
+                    "C" => paths.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join("\n"),
+                    _ => crate::shellpaths::compress(&paths),
+                };
                 let done = ops::set_clipboard(&words);
-                return self.toast(if done { "Copied the numbers" } else { "No clipboard helper (xclip, xsel or wl-copy)" });
+                let said = match which {
+                    "c" => "Copied the numbers",
+                    "C" => "Copied both paths",
+                    _ => "Copied both for the shell",
+                };
+                self.toast(if done { said } else { "No clipboard helper (xclip, xsel or wl-copy)" });
+                return true;
             }
-            Key::Character("s") => return self.save_difference(),
+            Key::Character("s") => {
+                self.save_difference();
+                return true;
+            }
             // Close up, the arrows look about: a fifth of the view a press,
             // a whole view with Shift.
             Key::Named(named @ (NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::ArrowUp | NamedKey::ArrowDown)) if !compare.zoom.fit => {
@@ -1090,10 +1125,14 @@ impl App {
                     compare.glide_to((x.clamp(0.0, iw), y.clamp(0.0, ih)), scale, glide);
                 }
             }
-            _ => return,
+            // Fitted, the arrows have nothing to look about: kept, rather
+            // than going on to another file under Compare.
+            Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::ArrowUp | NamedKey::ArrowDown) => return true,
+            _ => return false,
         }
         self.make_difference();
         self.redraw();
+        true
     }
 
     /// Space let go: both again.
@@ -1111,8 +1150,14 @@ impl App {
         let hit = compare.drawn.iter().rev().find(|(_, rect)| in_rect((x, y), *rect)).map(|(hit, _)| *hit);
         match hit {
             Some(Hit::Mode(mode)) => compare.set_mode(mode),
-            Some(Hit::Swap) => return self.compare_key(Key::Named(NamedKey::Tab)),
-            Some(Hit::Zoom) => return self.compare_key(Key::Character("z")),
+            Some(Hit::Swap) => {
+                self.compare_key(Key::Named(NamedKey::Tab));
+                return;
+            }
+            Some(Hit::Zoom) => {
+                self.compare_key(Key::Character("z"));
+                return;
+            }
             Some(Hit::Close) => self.compare = None,
             Some(Hit::Lock) => compare.locked = !compare.locked,
             Some(Hit::Speed(speed)) => compare.speed = speed,
@@ -1124,7 +1169,10 @@ impl App {
             Some(Hit::Amp(amp)) => compare.amp = amp,
             Some(Hit::Gray(gray)) => compare.gray = gray,
             Some(Hit::Hot(index)) => return self.go_to_hot(index),
-            Some(Hit::Copy) => return self.compare_key(Key::Character("c")),
+            Some(Hit::Copy) => {
+                self.compare_key(Key::Character("c"));
+                return;
+            }
             Some(Hit::Save) => return self.save_difference(),
             None if in_rect((x, y), compare.place) => compare.press = Some(Press::Picture { from: (x, y), center: compare.center, moved: false }),
             None => return,
@@ -1199,6 +1247,20 @@ impl App {
         let Some(mut compare) = self.compare.take() else { return };
         let names = compare.ids.map(|id| self.name_of(id));
         self.paint_compare(&mut compare, &names, canvas, text, px);
+        // The app's toasts are drawn before, under Compare: its own, and
+        // any other, told over it, below its bar.
+        if let Some((message, until)) = &self.toast {
+            if *until > Instant::now() {
+                let pad = px as i32;
+                let line = Text::line_height(px);
+                let w = text.width(message, px) + pad * 2;
+                let h = line + pad * 2 / 3;
+                let top = if compare.chrome { line + pad * 3 / 2 + pad } else { pad };
+                let x = canvas.width - w - pad;
+                draw::panel(canvas, x, top, w, h, h / 2);
+                text.draw(canvas, x + pad, top + pad / 3, px, TEXT_COLOR, message);
+            }
+        }
         self.compare = Some(compare);
     }
 
@@ -1783,6 +1845,13 @@ fn clip_to(text: &mut Text, words: &str, px: u32, width: i32) -> String {
         kept.pop();
     }
     format!("{kept}…")
+}
+
+/// The app's commands that go on as ever with Compare up: those about the
+/// window, and what is drawn over Compare. The rest act on the file on
+/// view, the list or a panel that Compare covers, and wait for it to go.
+fn passes_compare(command: &Command) -> bool {
+    matches!(command, Command::ToggleFullscreen | Command::SizeToImage | Command::TogglePointer | Command::ToggleHelp | Command::SaveFilelist)
 }
 
 fn verdict_color(score: f64) -> u32 {

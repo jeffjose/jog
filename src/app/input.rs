@@ -60,7 +60,7 @@ impl App {
             return self.video_panel_key(key);
         }
         if self.compare.is_some() {
-            return self.compare_key(key);
+            return self.compare_keys(key, numpad, event_loop);
         }
         if self.track_editor.is_some() {
             return self.track_editor_key(key);
