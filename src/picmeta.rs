@@ -25,8 +25,14 @@ pub struct Picture {
     pub color: crate::colorinfo::Color,
 }
 
+/// What a file carries, read from it, or fetched when it is a web address.
 pub fn read(path: &Path) -> Result<Picture, String> {
-    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    let bytes = crate::files::read(path).map_err(|error| error.to_string())?;
+    from_bytes(path, &bytes)
+}
+
+/// What a file carries, from its bytes, read already; `path` for its name.
+pub fn from_bytes(path: &Path, bytes: &[u8]) -> Result<Picture, String> {
     let mut picture = Picture { bytes: bytes.len() as u64, ..Picture::default() };
     let reader = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok();
     picture.format = reader.as_ref().and_then(|reader| reader.format()).map(|format| format!("{format:?}").to_uppercase());

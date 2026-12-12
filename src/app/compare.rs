@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use image::RgbImage;
 use winit::keyboard::{Key, NamedKey};
 
-use super::convert_panel::{in_rect, shown_region, verdict, ZOOMS};
+use super::convert_panel::{in_rect, verdict};
 use super::devtools::{section_head, HEAD_COLOR, WELL};
 use super::*;
 pub use crate::options::CompareMode as Mode;
@@ -26,6 +26,13 @@ const STAGE_COLOR: u32 = 0x0C0C0C;
 const SPEEDS: [u64; 3] = [250, 500, 1000];
 /// How much a difference is made larger, to choose from.
 const AMPS: [u32; 4] = [1, 4, 8, 16];
+/// The closest the pictures are looked at: each pixel 32 across.
+const MOST_ZOOM: f64 = 32.0;
+/// How quickly the zoom closes on where it is going: about a third of
+/// the way left every this long.
+const ZOOM_EASE: f64 = 0.065;
+/// How long the zoom is told on screen, the UI hidden, after it changes.
+const ZOOM_TOLD: Duration = Duration::from_millis(900);
 /// The pixels' differences, out of 255, as the chart groups them.
 pub const BUCKETS: [&str; 8] = ["0", "1–2", "3–4", "5–8", "9–16", "17–32", "33–64", "65+"];
 
@@ -192,6 +199,140 @@ fn frame_of(image: &RgbImage) -> Frame {
     Frame::still(image.width(), image.height(), image.dimensions(), pixels)
 }
 
+/// A picture and its halvings, each half the size of the one before, down
+/// to a few hundred pixels. Drawn smaller, a picture is read from the
+/// halving nearest the size it is drawn at: smooth at any zoom, and quick
+/// enough to draw afresh on every frame while the zoom moves.
+pub struct Mips(Vec<Frame>);
+
+impl Mips {
+    pub fn of(frame: Frame) -> Mips {
+        let mut levels = vec![frame];
+        loop {
+            let last = &levels[levels.len() - 1];
+            if last.width.max(last.height) <= 256 || last.width < 2 || last.height < 2 {
+                break;
+            }
+            let half = halve(last);
+            levels.push(half);
+        }
+        Mips(levels)
+    }
+}
+
+impl std::ops::Deref for Mips {
+    type Target = Frame;
+
+    fn deref(&self) -> &Frame {
+        &self.0[0]
+    }
+}
+
+/// A picture half the size, each pixel the mean of the four it stands for.
+fn halve(frame: &Frame) -> Frame {
+    use rayon::prelude::*;
+    let (w, h) = (frame.width / 2, frame.height / 2);
+    let sw = frame.width as usize;
+    let mut pixels = vec![0u32; w as usize * h as usize];
+    pixels.par_chunks_exact_mut(w.max(1) as usize).enumerate().for_each(|(y, row)| {
+        let (upper, lower) = (&frame.pixels[2 * y * sw..][..sw], &frame.pixels[(2 * y + 1) * sw..][..sw]);
+        for (x, pixel) in row.iter_mut().enumerate() {
+            let four = [upper[2 * x], upper[2 * x + 1], lower[2 * x], lower[2 * x + 1]];
+            let mean = |shift: u32| (four.iter().map(|p| p >> shift & 0xFF).sum::<u32>() + 2) / 4 << shift;
+            *pixel = mean(16) | mean(8) | mean(0);
+        }
+    });
+    Frame::still(w, h, (w, h), pixels)
+}
+
+/// The part `shown` of a picture, in its own pixels, drawn `size` large.
+/// Larger than it is, each pixel a square block, so that what an encoder
+/// did shows as it is; smaller, blended from the nearest halving.
+fn sample(mips: &Mips, shown: [f64; 4], (w, h): (i32, i32)) -> Vec<u32> {
+    use rayon::prelude::*;
+    let mut out = vec![0u32; w.max(0) as usize * h.max(0) as usize];
+    if w <= 0 || h <= 0 || shown[2] <= 0.0 || shown[3] <= 0.0 {
+        return out;
+    }
+    let scale = f64::from(w) / shown[2];
+    if scale >= 1.0 {
+        let source = &mips.0[0];
+        let (sw, sh) = (source.width as usize, source.height as usize);
+        let columns: Vec<usize> = (0..w as usize).map(|x| ((shown[0] + (x as f64 + 0.5) / scale) as usize).min(sw - 1)).collect();
+        out.par_chunks_exact_mut(w as usize).enumerate().for_each(|(y, row)| {
+            let sy = ((shown[1] + (y as f64 + 0.5) * shown[3] / f64::from(h)) as usize).min(sh - 1);
+            let from = &source.pixels[sy * sw..][..sw];
+            for (pixel, x) in row.iter_mut().zip(&columns) {
+                *pixel = from[*x];
+            }
+        });
+        return out;
+    }
+    let level = (((1.0 / scale).log2().floor()) as usize).min(mips.0.len() - 1);
+    let source = &mips.0[level];
+    let k = f64::from(1u32 << level);
+    let (sw, sh) = (source.width as usize, source.height as usize);
+    // For each column and row drawn, the two it lies between and how far
+    // towards the second, out of 256.
+    let between = |at: f64, most: usize| -> (usize, usize, u32) {
+        let at = (at / k - 0.5).clamp(0.0, (most - 1) as f64);
+        let first = at as usize;
+        (first, (first + 1).min(most - 1), ((at - first as f64) * 256.0) as u32)
+    };
+    let columns: Vec<(usize, usize, u32)> = (0..w as usize).map(|x| between(shown[0] + (x as f64 + 0.5) * shown[2] / f64::from(w), sw)).collect();
+    out.par_chunks_exact_mut(w as usize).enumerate().for_each(|(y, row)| {
+        let (top, bottom, down) = between(shown[1] + (y as f64 + 0.5) * shown[3] / f64::from(h), sh);
+        let (upper, lower) = (&source.pixels[top * sw..][..sw], &source.pixels[bottom * sw..][..sw]);
+        for (pixel, &(left, right, across)) in row.iter_mut().zip(&columns) {
+            *pixel = ui::mix(ui::mix(upper[left], upper[right], across), ui::mix(lower[left], lower[right], across), down);
+        }
+    });
+    out
+}
+
+/// The part of a picture of `size` shown in a box at `scale` screen
+/// pixels to its one, around `center` (a share of it across and down),
+/// kept within the picture; and where in the box it goes, in the middle
+/// of it where the picture does not fill it.
+fn view_of((iw, ih): (f64, f64), b: [i32; 4], scale: f64, center: (f64, f64)) -> ([f64; 4], [i32; 4]) {
+    let dw = (iw * scale).min(f64::from(b[2])).round().max(1.0);
+    let dh = (ih * scale).min(f64::from(b[3])).round().max(1.0);
+    let (vw, vh) = ((dw / scale).min(iw), (dh / scale).min(ih));
+    let left = (center.0 * iw - vw / 2.0).clamp(0.0, (iw - vw).max(0.0));
+    let top = (center.1 * ih - vh / 2.0).clamp(0.0, (ih - vh).max(0.0));
+    let x = b[0] + ((f64::from(b[2]) - dw) / 2.0).round() as i32;
+    let y = b[1] + ((f64::from(b[3]) - dh) / 2.0).round() as i32;
+    ([left, top, vw, vh], [x, y, dw as i32, dh as i32])
+}
+
+/// How large the pictures are drawn, and where that is going.
+struct Zoom {
+    /// Fitted: the scale follows the box, whatever its size.
+    fit: bool,
+    /// Screen pixels to one of the first picture's, as drawn now; and as
+    /// it is going to be.
+    scale: f64,
+    target: f64,
+    /// The point of the picture held under a point of the screen (in the
+    /// first box's terms) while the scale moves.
+    anchor: Option<((f64, f64), (f64, f64))>,
+    /// The middle the view glides to.
+    glide: Option<(f64, f64)>,
+    last: Instant,
+    /// Until when the zoom is told, with the UI hidden.
+    told: Option<Instant>,
+}
+
+impl Zoom {
+    fn fitted() -> Zoom {
+        Zoom { fit: true, scale: 1.0, target: 1.0, anchor: None, glide: None, last: Instant::now(), told: None }
+    }
+
+    fn moving(&self) -> bool {
+        self.anchor.is_some() || self.glide.is_some() || (!self.fit && self.scale != self.target)
+    }
+}
+
 /// A picture drawn back into one to save.
 fn image_of(frame: &Frame) -> RgbImage {
     let bytes: Vec<u8> = frame.pixels.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
@@ -212,22 +353,20 @@ pub struct Facts {
 
 fn facts(path: &Path) -> Facts {
     let ext = path.extension().map(|ext| ext.to_string_lossy().to_uppercase()).unwrap_or_default();
-    let mut facts = Facts { format: ext, bytes: std::fs::metadata(path).map_or(0, |meta| meta.len()), ..Facts::default() };
-    if files::is_url(path) {
-        return facts;
-    }
-    if let Ok(picture) = crate::picmeta::read(path) {
+    let mut facts = Facts { format: ext, ..Facts::default() };
+    // Read once, here or over the web: its size, what it is, and for a
+    // JPEG its tables.
+    let Ok(bytes) = files::read(path) else { return facts };
+    facts.bytes = bytes.len() as u64;
+    if let Ok(picture) = crate::picmeta::from_bytes(path, &bytes) {
         facts.format = picture.format.unwrap_or(facts.format);
-        facts.bytes = picture.bytes;
         facts.profile = picture.icc.map(|(name, _)| name);
     }
     if facts.format == "JPG" {
         facts.format = "JPEG".into();
     }
     if facts.format == "JPEG" {
-        let mut head = vec![0u8; 1 << 18];
-        let read = std::fs::File::open(path).and_then(|mut file| std::io::Read::read(&mut file, &mut head)).unwrap_or(0);
-        (facts.quality, facts.chroma) = jpeg_facts(&head[..read]);
+        (facts.quality, facts.chroma) = jpeg_facts(&bytes[..bytes.len().min(1 << 18)]);
     }
     facts
 }
@@ -332,7 +471,6 @@ struct Layer {
     which: u32,
     shown: [i64; 4],
     size: (i32, i32),
-    zoom: u32,
     frame: Arc<Frame>,
 }
 
@@ -343,7 +481,7 @@ pub struct Compare {
     bytes: [u64; 2],
     facts: Option<[Facts; 2]>,
     /// The two as they are drawn, made once on another thread.
-    images: Option<[Arc<Frame>; 2]>,
+    images: Option<[Arc<Mips>; 2]>,
     failed: Option<String>,
     /// How near the smaller file is to the larger, taken for the original,
     /// once worked out; `None` within when they are not of a size. The
@@ -352,7 +490,7 @@ pub struct Compare {
     original: usize,
     stats: Option<Arc<Stats>>,
     /// Pictures of the difference, by how they were made: amplified, gray.
-    differences: Vec<((u32, bool), Arc<Frame>)>,
+    differences: Vec<((u32, bool), Arc<Mips>)>,
     making: Option<(u32, bool)>,
     pub mode: Mode,
     /// Where the divider is across the picture, 0 to 1.
@@ -368,8 +506,10 @@ pub struct Compare {
     onion: u32,
     amp: u32,
     gray: bool,
-    zoom: u32,
+    zoom: Zoom,
     center: (f64, f64),
+    /// Tab pressed: the two the other way round from how they were read.
+    swapped: bool,
     show_hot: bool,
     hot: Option<usize>,
     /// Everything about the pictures shown; `u` takes it away.
@@ -381,7 +521,9 @@ pub struct Compare {
     /// Where the pictures were drawn, for clicks: the box, and in it the
     /// part of the first picture shown and where.
     place: [i32; 4],
-    view: Option<([f64; 4], [i32; 4])>,
+    /// Each box a picture is drawn in, the part of the first picture
+    /// shown there and where.
+    views: Vec<([i32; 4], [f64; 4], [i32; 4])>,
     layers: RefCell<Vec<Layer>>,
 }
 
@@ -396,43 +538,173 @@ impl Compare {
         self.paused = false;
     }
 
-    /// The part of a picture shown, fitted to `size`: scaled once, then
+    /// The part of a picture shown, drawn `size` large: made once, then
     /// kept for as long as the view does not change.
-    fn layer(&self, which: u32, source: &Frame, shown: [f64; 4], size: (i32, i32), zoom: u32) -> Option<Arc<Frame>> {
-        use rayon::prelude::*;
+    fn layer(&self, which: u32, source: &Mips, shown: [f64; 4], size: (i32, i32)) -> Option<Arc<Frame>> {
         let key = shown.map(|v| (v * 1000.0).round() as i64);
         let mut layers = self.layers.borrow_mut();
-        if let Some(layer) = layers.iter().find(|l| l.which == which && l.shown == key && l.size == size && l.zoom == zoom) {
+        if let Some(layer) = layers.iter().find(|l| l.which == which && l.shown == key && l.size == size) {
             return Some(layer.frame.clone());
         }
         let (w, h) = size;
-        let (sw, sh) = (source.width as usize, source.height as usize);
-        if w <= 0 || h <= 0 || sw == 0 || sh == 0 || source.pixels.len() < sw * sh {
+        if w <= 0 || h <= 0 || source.width == 0 || source.height == 0 {
             return None;
         }
-        let whole = shown[0] <= 0.0 && shown[1] <= 0.0 && shown[2] >= sw as f64 - 0.5 && shown[3] >= sh as f64 - 0.5;
-        let mut pixels = vec![0u32; w as usize * h as usize];
-        if whole && w as usize <= sw {
-            // The whole made smaller, smoothly.
-            Canvas::new(&mut pixels, w as u32, h as u32).image(source, 0, 0, w, h);
-        } else {
-            // Made larger, each pixel a square block: what the encoder did
-            // shows as it is.
-            let columns: Vec<usize> = (0..w as usize).map(|x| ((shown[0] + (x as f64 + 0.5) * shown[2] / f64::from(w)) as usize).min(sw - 1)).collect();
-            pixels.par_chunks_exact_mut(w as usize).enumerate().for_each(|(y, row)| {
-                let sy = ((shown[1] + (y as f64 + 0.5) * shown[3] / f64::from(h)) as usize).min(sh - 1);
-                let from = &source.pixels[sy * sw..][..sw];
-                for (pixel, x) in row.iter_mut().zip(&columns) {
-                    *pixel = from[*x];
-                }
-            });
-        }
+        let pixels = sample(source, shown, size);
         let frame = Arc::new(Frame::still(w as u32, h as u32, (w as u32, h as u32), pixels));
+        // Two pictures in two places at most, and the difference.
         if layers.len() >= 6 {
             layers.remove(0);
         }
-        layers.push(Layer { which, shown: key, size, zoom, frame: frame.clone() });
+        layers.push(Layer { which, shown: key, size, frame: frame.clone() });
         Some(frame)
+    }
+
+    /// The first picture's size, in its pixels.
+    fn picture_size(&self) -> Option<(f64, f64)> {
+        self.images.as_ref().map(|[a, _]| (f64::from(a.width), f64::from(a.height)))
+    }
+
+    /// The scale at which the whole of the first picture fits its box.
+    fn fit_scale(&self) -> f64 {
+        let (Some((iw, ih)), Some((b, ..))) = (self.picture_size(), self.views.first()) else { return 1.0 };
+        (f64::from(b[2]) / iw).min(f64::from(b[3]) / ih).max(1e-3)
+    }
+
+    /// Screen pixels to one of the first picture's, as drawn now.
+    fn scale_now(&self) -> f64 {
+        if self.zoom.fit {
+            self.fit_scale()
+        } else {
+            self.zoom.scale
+        }
+    }
+
+    /// Where the zoom is going, or is.
+    fn scale_wanted(&self) -> f64 {
+        if self.zoom.fit {
+            self.fit_scale()
+        } else {
+            self.zoom.target
+        }
+    }
+
+    /// The point of the first picture under a point of the screen, if it is
+    /// over one of the boxes; and that screen point in the first box's terms.
+    fn picture_point(&self, (x, y): (f64, f64)) -> Option<((f64, f64), (f64, f64))> {
+        let (iw, ih) = self.picture_size()?;
+        let first = self.views.first()?.0;
+        let scale = self.scale_now();
+        let b = self.views.iter().map(|(b, ..)| *b).find(|b| in_rect((x, y), *b))?;
+        // As it stands now, which may be ahead of the frame last drawn.
+        let (shown, dest) = view_of((iw, ih), b, scale, self.center);
+        let px = (shown[0] + (x - f64::from(dest[0])) / scale).clamp(0.0, iw);
+        let py = (shown[1] + (y - f64::from(dest[1])) / scale).clamp(0.0, ih);
+        Some(((px, py), (x - f64::from(b[0] - first[0]), y - f64::from(b[1] - first[1]))))
+    }
+
+    /// Zooms to `target`, about the point under `at` if it is over the
+    /// pictures, else about the middle: gliding there, or at once.
+    fn zoom_to(&mut self, target: f64, at: Option<(f64, f64)>, glide: bool) {
+        let Some(&(first, ..)) = self.views.first() else { return };
+        let fit = self.fit_scale();
+        let target = target.clamp(fit.min(MOST_ZOOM), MOST_ZOOM.max(fit));
+        let middle = (f64::from(first[0]) + f64::from(first[2]) / 2.0, f64::from(first[1]) + f64::from(first[3]) / 2.0);
+        let at = at.filter(|at| self.views.iter().any(|(b, ..)| in_rect(*at, *b))).unwrap_or(middle);
+        self.zoom.anchor = self.picture_point(at);
+        self.zoom.scale = self.scale_now();
+        self.zoom.fit = false;
+        self.zoom.target = target;
+        self.zoom.glide = None;
+        self.zoom.last = Instant::now();
+        self.zoom.told = Some(Instant::now() + ZOOM_TOLD);
+        self.hot = None;
+        if !glide {
+            self.zoom.scale = target;
+            self.hold_anchor();
+            self.settle_zoom();
+        }
+    }
+
+    /// Glides to show the part of the first picture around `center` (in
+    /// its pixels) at `scale`.
+    fn glide_to(&mut self, center: (f64, f64), scale: f64, glide: bool) {
+        let Some((iw, ih)) = self.picture_size() else { return };
+        self.zoom.scale = self.scale_now();
+        self.zoom.fit = false;
+        self.zoom.target = scale.clamp(self.fit_scale().min(MOST_ZOOM), MOST_ZOOM);
+        self.zoom.anchor = None;
+        self.zoom.glide = Some((center.0 / iw, center.1 / ih));
+        self.zoom.last = Instant::now();
+        if !glide {
+            self.zoom.scale = self.zoom.target;
+            self.center = self.zoom.glide.unwrap_or(self.center);
+            self.settle_zoom();
+        }
+    }
+
+    /// The middle of the view set so that the anchored point of the
+    /// picture stays under its point of the screen at the scale now.
+    fn hold_anchor(&mut self) {
+        let (Some(((px, py), (sx, sy))), Some((iw, ih)), Some(&(b, ..))) = (self.zoom.anchor, self.picture_size(), self.views.first()) else { return };
+        let scale = self.zoom.scale;
+        // Where the picture overflows the box, its view starts at the
+        // box's edge; the anchored point is that far in.
+        let left = px - (sx - f64::from(b[0])) / scale;
+        let top = py - (sy - f64::from(b[1])) / scale;
+        self.center = ((left + f64::from(b[2]) / scale / 2.0) / iw, (top + f64::from(b[3]) / scale / 2.0) / ih);
+    }
+
+    /// The zoom arrived: fitted if it came back to the whole, and its
+    /// middle brought back within the picture.
+    fn settle_zoom(&mut self) {
+        self.zoom.anchor = None;
+        self.zoom.glide = None;
+        if self.zoom.scale <= self.fit_scale() * 1.0001 {
+            self.zoom.fit = true;
+            self.center = (0.5, 0.5);
+            return;
+        }
+        if let (Some(size), Some(&(b, ..))) = (self.picture_size(), self.views.first()) {
+            let (shown, _) = view_of(size, b, self.zoom.scale, self.center);
+            self.center = ((shown[0] + shown[2] / 2.0) / size.0, (shown[1] + shown[3] / 2.0) / size.1);
+        }
+    }
+
+    /// One step of the zoom towards where it is going; whether it still
+    /// moves.
+    fn step_zoom(&mut self, now: Instant) -> bool {
+        if !self.zoom.moving() {
+            return false;
+        }
+        let dt = now.saturating_duration_since(self.zoom.last).as_secs_f64().min(0.1);
+        self.zoom.last = now;
+        let k = 1.0 - (-dt / ZOOM_EASE).exp();
+        let (from, to) = (self.zoom.scale.ln(), self.zoom.target.ln());
+        self.zoom.scale = if (to - from).abs() < 0.002 { self.zoom.target } else { (from + (to - from) * k).exp() };
+        self.hold_anchor();
+        if let Some(goal) = self.zoom.glide {
+            let near = (goal.0 - self.center.0).abs() < 1e-4 && (goal.1 - self.center.1).abs() < 1e-4;
+            self.center = if near { goal } else { (self.center.0 + (goal.0 - self.center.0) * k, self.center.1 + (goal.1 - self.center.1) * k) };
+            if near {
+                self.zoom.glide = None;
+            }
+        }
+        if self.zoom.scale == self.zoom.target && self.zoom.glide.is_none() {
+            self.settle_zoom();
+            return false;
+        }
+        true
+    }
+
+    /// The zoom in words: "fit 64%", "250%".
+    fn zoom_words(&self) -> String {
+        let percent = |scale: f64| format!("{:.0}%", scale * 100.0);
+        if self.zoom.fit {
+            format!("fit {}", percent(self.fit_scale()))
+        } else {
+            percent(self.zoom.scale)
+        }
     }
 
     /// Of the second picture, the part that matches the first's `shown`:
@@ -443,7 +715,7 @@ impl Compare {
         [shown[0] * kx, shown[1] * ky, shown[2] * kx, shown[3] * ky]
     }
 
-    fn difference_now(&self) -> Option<&Arc<Frame>> {
+    fn difference_now(&self) -> Option<&Arc<Mips>> {
         self.differences.iter().find(|(look, _)| *look == (self.amp, self.gray)).map(|(_, image)| image)
     }
 
@@ -510,13 +782,16 @@ impl App {
         // Read, decoded as they are shown, measured and scored, on another
         // thread, each told as it is ready.
         std::thread::spawn(move || {
-            let _ = proxy.send_event(Event::CompareFacts(ticket, Box::new([facts(&jobs[0].0), facts(&jobs[1].0)])));
+            let found = [facts(&jobs[0].0), facts(&jobs[1].0)];
+            // Their sizes as read, a web address's too.
+            let first_original = found[0].bytes >= found[1].bytes;
+            let _ = proxy.send_event(Event::CompareFacts(ticket, Box::new(found)));
             let open = |(path, transform): &(PathBuf, Transform)| -> Result<RgbImage, String> {
                 let image = crate::decode::open_guarded(path).map_err(|error| format!("{}: {error}", path.display()))?;
                 Ok(convert::flat(&convert::turned(image, *transform)))
             };
             let images = open(&jobs[0]).and_then(|a| Ok([a, open(&jobs[1])?]));
-            let frames = images.as_ref().map(|[a, b]| [Arc::new(frame_of(a)), Arc::new(frame_of(b))]).map_err(Clone::clone);
+            let frames = images.as_ref().map(|[a, b]| [Arc::new(Mips::of(frame_of(a))), Arc::new(Mips::of(frame_of(b)))]).map_err(Clone::clone);
             let _ = proxy.send_event(Event::CompareLoaded(ticket, frames));
             let both = images.ok();
             let Some([a, b]) = both else { return };
@@ -524,7 +799,7 @@ impl App {
                 // The quick numbers and where they differ first; then the score.
                 let stats = Stats::of(&a, &b);
                 let look = (8, false);
-                let image = difference(&stats.raw, stats.size, look.0, look.1);
+                let image = Mips::of(difference(&stats.raw, stats.size, look.0, look.1));
                 let _ = proxy.send_event(Event::CompareStats(ticket, Arc::new(stats)));
                 let _ = proxy.send_event(Event::CompareDifference(ticket, look, Arc::new(image)));
             }
@@ -554,8 +829,9 @@ impl App {
             onion: 50,
             amp: 8,
             gray: false,
-            zoom: 0,
+            zoom: Zoom::fitted(),
             center: (0.5, 0.5),
+            swapped: false,
             show_hot: true,
             hot: None,
             chrome: true,
@@ -563,7 +839,7 @@ impl App {
             press: None,
             drawn: Vec::new(),
             place: [0; 4],
-            view: None,
+            views: Vec::new(),
             layers: RefCell::new(Vec::new()),
         };
         compare.set_mode(mode);
@@ -583,10 +859,12 @@ impl App {
         self.compare.as_mut().filter(|compare| compare.ticket == ticket)
     }
 
-    pub(super) fn compare_loaded(&mut self, ticket: u64, images: Result<[Arc<Frame>; 2], String>) {
+    pub(super) fn compare_loaded(&mut self, ticket: u64, images: Result<[Arc<Mips>; 2], String>) {
         let Some(compare) = self.compare_of(ticket) else { return };
         match images {
-            Ok(images) => compare.images = Some(images),
+            // Read in the order they were opened in; Tab may have swapped
+            // them since.
+            Ok([a, b]) => compare.images = Some(if compare.swapped { [b, a] } else { [a, b] }),
             Err(error) => compare.failed = Some(error),
         }
         self.redraw();
@@ -594,6 +872,11 @@ impl App {
 
     pub(super) fn compare_facts(&mut self, ticket: u64, facts: [Facts; 2]) {
         if let Some(compare) = self.compare_of(ticket) {
+            let [a, b] = facts;
+            let facts = if compare.swapped { [b, a] } else { [a, b] };
+            // The sizes as read: a web address has none on disk here.
+            compare.bytes = [facts[0].bytes, facts[1].bytes];
+            compare.original = if facts[0].bytes >= facts[1].bytes { compare.ids[0] } else { compare.ids[1] };
             compare.facts = Some(facts);
             self.redraw();
         }
@@ -613,7 +896,7 @@ impl App {
         }
     }
 
-    pub(super) fn compare_difference(&mut self, ticket: u64, look: (u32, bool), image: Arc<Frame>) {
+    pub(super) fn compare_difference(&mut self, ticket: u64, look: (u32, bool), image: Arc<Mips>) {
         let Some(compare) = self.compare_of(ticket) else { return };
         if compare.making == Some(look) {
             compare.making = None;
@@ -641,7 +924,7 @@ impl App {
         compare.making = Some(look);
         let ticket = compare.ticket;
         std::thread::spawn(move || {
-            let image = difference(&stats.raw, stats.size, look.0, look.1);
+            let image = Mips::of(difference(&stats.raw, stats.size, look.0, look.1));
             let _ = proxy.send_event(Event::CompareDifference(ticket, look, Arc::new(image)));
         });
     }
@@ -678,26 +961,27 @@ impl App {
         Some(self.compare.as_ref()?.ids.map(|id| self.name_of(id)))
     }
 
-    /// Goes to a hotspot: close enough that it fills the view.
+    /// Glides to a hotspot, close enough that it about fills the view.
     fn go_to_hot(&mut self, index: usize) {
+        let glide = self.options.animations;
         let Some(compare) = &mut self.compare else { return };
-        let (Some(stats), Some([a, _])) = (&compare.stats, &compare.images) else { return };
-        let Some(hot) = stats.hots.get(index) else { return };
-        let [x, y, w, h] = hot.rect;
-        let (pw, ph) = (compare.place[2].max(1), compare.place[3].max(1));
-        // The closest of the zooms at which all of it is still in view.
-        compare.zoom = [4, 2, 1].into_iter().find(|z| pw / *z as i32 >= w as i32 && ph / *z as i32 >= h as i32).unwrap_or(1);
-        compare.center = ((f64::from(x) + f64::from(w) / 2.0) / f64::from(a.width), (f64::from(y) + f64::from(h) / 2.0) / f64::from(a.height));
-        compare.hot = Some(index);
-        compare.show_hot = true;
         if compare.mode == Mode::Side {
             compare.set_mode(Mode::Swipe);
         }
+        let Some(stats) = compare.stats.clone() else { return };
+        let Some(hot) = stats.hots.get(index) else { return };
+        let Some(&(b, ..)) = compare.views.first() else { return };
+        let [x, y, w, h] = hot.rect.map(f64::from);
+        let scale = (f64::from(b[2]) / w).min(f64::from(b[3]) / h) * 0.85;
+        compare.glide_to((x + w / 2.0, y + h / 2.0), scale.max(1.0), glide);
+        compare.hot = Some(index);
+        compare.show_hot = true;
         self.redraw();
     }
 
     pub(super) fn compare_key(&mut self, key: Key<&str>) {
         let shift = self.modifiers.shift_key();
+        let (glide, mouse) = (self.options.animations, self.mouse);
         let Some(compare) = &mut self.compare else { return };
         let hots = compare.stats.as_ref().map_or(0, |stats| stats.hots.len());
         match key {
@@ -722,16 +1006,22 @@ impl App {
                 if let Some(facts) = &mut compare.facts {
                     facts.swap(0, 1);
                 }
+                compare.swapped = !compare.swapped;
                 compare.layers.borrow_mut().clear();
             }
             Key::Named(NamedKey::Space) if compare.mode == Mode::Flicker => compare.paused = !compare.paused,
             Key::Named(NamedKey::Space) => compare.holding = true,
             Key::Character("l") => compare.locked = !compare.locked,
+            // Fit, 100%, 200%, 400% and back, about the pointer.
             Key::Character("z") => {
-                let at = ZOOMS.iter().position(|z| *z == compare.zoom).unwrap_or(0);
-                compare.zoom = ZOOMS[(at + 1) % ZOOMS.len()];
+                let now = compare.scale_wanted();
+                let next = if compare.zoom.fit && now < 0.995 { 1.0 } else { [1.0, 2.0, 4.0].into_iter().find(|s| *s > now * 1.01).unwrap_or(0.0) };
+                compare.zoom_to(next, Some(mouse), glide);
             }
-            Key::Character("0") => compare.zoom = 0,
+            Key::Character("0") => {
+                let fit = compare.fit_scale();
+                compare.zoom_to(fit, Some(mouse), glide);
+            }
             Key::Character("h") => compare.show_hot = !compare.show_hot,
             Key::Character("]") | Key::Character("[") if hots > 0 => {
                 let forward = key == Key::Character("]");
@@ -757,8 +1047,9 @@ impl App {
                         compare.amp = AMPS[if up { (at + 1).min(AMPS.len() - 1) } else { at.saturating_sub(1) }];
                     }
                     _ => {
-                        let at = ZOOMS.iter().position(|z| *z == compare.zoom).unwrap_or(0);
-                        compare.zoom = ZOOMS[if up { (at + 1).min(ZOOMS.len() - 1) } else { at.saturating_sub(1) }];
+                        let step = if up { ZOOM_STEP } else { 1.0 / ZOOM_STEP };
+                        let target = compare.scale_wanted() * step;
+                        compare.zoom_to(target, Some(mouse), glide);
                     }
                 }
             }
@@ -781,20 +1072,22 @@ impl App {
             Key::Character("s") => return self.save_difference(),
             // Close up, the arrows look about: a fifth of the view a press,
             // a whole view with Shift.
-            Key::Named(named @ (NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::ArrowUp | NamedKey::ArrowDown)) if compare.zoom > 0 => {
-                if let Some((shown, _)) = compare.view {
-                    let Some([a, _]) = &compare.images else { return };
+            Key::Named(named @ (NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::ArrowUp | NamedKey::ArrowDown)) if !compare.zoom.fit => {
+                if let Some(&(_, shown, _)) = compare.views.first() {
                     let share = if shift { 1.0 } else { 0.2 };
-                    let (dx, dy) = (shown[2] / f64::from(a.width) * share, shown[3] / f64::from(a.height) * share);
-                    let (x, y) = &mut compare.center;
+                    let (dx, dy) = (shown[2] * share, shown[3] * share);
+                    // From where it is going, should a glide be under way.
+                    let (iw, ih) = compare.picture_size().unwrap_or((1.0, 1.0));
+                    let from = compare.zoom.glide.unwrap_or(compare.center);
+                    let (mut x, mut y) = (from.0 * iw, from.1 * ih);
                     match named {
-                        NamedKey::ArrowLeft => *x -= dx,
-                        NamedKey::ArrowRight => *x += dx,
-                        NamedKey::ArrowUp => *y -= dy,
-                        _ => *y += dy,
+                        NamedKey::ArrowLeft => x -= dx,
+                        NamedKey::ArrowRight => x += dx,
+                        NamedKey::ArrowUp => y -= dy,
+                        _ => y += dy,
                     }
-                    *x = x.clamp(0.0, 1.0);
-                    *y = y.clamp(0.0, 1.0);
+                    let scale = compare.scale_wanted();
+                    compare.glide_to((x.clamp(0.0, iw), y.clamp(0.0, ih)), scale, glide);
                 }
             }
             _ => return,
@@ -851,11 +1144,16 @@ impl App {
             Some(Press::Picture { from, center, moved }) => {
                 let (dx, dy) = (x - from.0, y - from.1);
                 *moved |= dx.hypot(dy) > 4.0;
-                if *moved && compare.zoom > 0 {
-                    if let Some([a, _]) = &compare.images {
-                        let z = f64::from(compare.zoom);
-                        compare.center.0 = (center.0 - dx / z / f64::from(a.width)).clamp(0.0, 1.0);
-                        compare.center.1 = (center.1 - dy / z / f64::from(a.height)).clamp(0.0, 1.0);
+                let (from, center, moved) = (*from, *center, *moved);
+                if moved && !compare.zoom.fit {
+                    if let Some((iw, ih)) = compare.picture_size() {
+                        // The picture follows the hand: no anchor nor glide
+                        // of its own meanwhile.
+                        let scale = compare.scale_now();
+                        compare.zoom.anchor = None;
+                        compare.zoom.glide = None;
+                        let (dx, dy) = (x - from.0, y - from.1);
+                        compare.center = (center.0 - dx / scale / iw, center.1 - dy / scale / ih);
                     }
                 }
             }
@@ -866,41 +1164,34 @@ impl App {
 
     /// Let go: a press that did not move looks closer there, or back out.
     pub(super) fn compare_release(&mut self, x: f64, y: f64) {
+        let glide = self.options.animations;
         let Some(compare) = &mut self.compare else { return };
         let press = compare.press.take();
-        if let Some(Press::Picture { moved: false, .. }) = press {
-            if compare.zoom > 0 {
-                compare.zoom = 0;
-                compare.hot = None;
-            } else if let (Some((shown, dest)), Some([a, _])) = (compare.view, &compare.images) {
-                let fx = ((x - f64::from(dest[0])) / f64::from(dest[2].max(1))).clamp(0.0, 1.0);
-                let fy = ((y - f64::from(dest[1])) / f64::from(dest[3].max(1))).clamp(0.0, 1.0);
-                compare.center = ((shown[0] + fx * shown[2]) / f64::from(a.width), (shown[1] + fy * shown[3]) / f64::from(a.height));
-                compare.zoom = 1;
+        match press {
+            // A click looks closer there, or goes back to the whole.
+            Some(Press::Picture { moved: false, .. }) => {
+                let fit = compare.fit_scale();
+                let target = if compare.zoom.fit { if fit < 1.0 { 1.0 } else { fit * 2.0 } } else { fit };
+                compare.zoom_to(target, Some((x, y)), glide);
             }
+            // A drag let go: its middle brought back within the picture.
+            Some(Press::Picture { moved: true, .. }) if !compare.zoom.moving() => compare.settle_zoom(),
+            _ => {}
         }
         self.redraw();
     }
 
-    /// The wheel zooms, about the pointer when it starts from the whole.
+    /// The wheel zooms smoothly about the pointer: each notch a quarter
+    /// larger or smaller, a touchpad's scroll by as much as it moved, and
+    /// notches that come quickly adding up.
     pub(super) fn compare_wheel(&mut self, lines: f64) {
-        let mouse = self.mouse;
+        let (glide, mouse) = (self.options.animations, self.mouse);
         let Some(compare) = &mut self.compare else { return };
-        let at = ZOOMS.iter().position(|z| *z == compare.zoom).unwrap_or(0);
-        let to = if lines > 0.0 { (at + 1).min(ZOOMS.len() - 1) } else { at.saturating_sub(1) };
-        if to == at {
+        if compare.images.is_none() {
             return;
         }
-        if compare.zoom == 0 {
-            if let (Some((shown, dest)), Some([a, _])) = (compare.view, &compare.images) {
-                if in_rect(mouse, dest) {
-                    let fx = (mouse.0 - f64::from(dest[0])) / f64::from(dest[2].max(1));
-                    let fy = (mouse.1 - f64::from(dest[1])) / f64::from(dest[3].max(1));
-                    compare.center = ((shown[0] + fx * shown[2]) / f64::from(a.width), (shown[1] + fy * shown[3]) / f64::from(a.height));
-                }
-            }
-        }
-        compare.zoom = ZOOMS[to];
+        let target = compare.scale_wanted() * ZOOM_STEP.powf(lines);
+        compare.zoom_to(target, Some(mouse), glide);
         self.redraw();
     }
 
@@ -965,16 +1256,11 @@ impl App {
         let hold = if compare.mode == Mode::Flicker { "" } else { "Space hold the first  ·  " };
         let keys = format!("1–5 mode  ·  {for_mode}  ·  Tab swap  ·  {hold}click look closer  ·  z zoom  ·  h [ ] hotspots  ·  i numbers  ·  u hide all  ·  c copy  ·  Esc close");
         text.draw(canvas, pad, fy + (foot_h - small_line) / 2, small, DIM_TEXT_COLOR, &keys);
-        let zoom = match compare.zoom {
-            0 => "fit".to_string(),
-            z => format!("{}%", z * 100),
-        };
-        let at = compare.view.zip(compare.images.as_ref()).and_then(|((shown, dest), _)| {
-            in_rect(mouse, dest).then(|| {
-                let x = shown[0] + (mouse.0 - f64::from(dest[0])) / f64::from(dest[2].max(1)) * shown[2];
-                let y = shown[1] + (mouse.1 - f64::from(dest[1])) / f64::from(dest[3].max(1)) * shown[3];
-                format!("{}, {}  ·  ", x as u32, y as u32)
-            })
+        let zoom = compare.zoom_words();
+        let at = compare.views.iter().find(|(_, _, dest)| in_rect(mouse, *dest)).map(|(_, shown, dest)| {
+            let x = shown[0] + (mouse.0 - f64::from(dest[0])) / f64::from(dest[2].max(1)) * shown[2];
+            let y = shown[1] + (mouse.1 - f64::from(dest[1])) / f64::from(dest[3].max(1)) * shown[3];
+            format!("{}, {}  ·  ", x as u32, y as u32)
         });
         let status = format!("{}{zoom}", at.unwrap_or_default());
         let sw = text.width(&status, small);
@@ -1004,11 +1290,8 @@ impl App {
         let place = Button { x: right, y: py, width: close, height: close, command: Command::Compare };
         draw::round_button(canvas, text, &place, commands::icons::X, px, in_rect(mouse, [right, py, close, close]), false, false);
         drawn.push((Hit::Close, [right, py, close, close]));
-        let zoom = match compare.zoom {
-            0 => "Fit".to_string(),
-            z => format!("{}%", z * 100),
-        };
-        let item = Item::Pill { words: zoom, key: "z", on: compare.zoom > 0, hit: Hit::Zoom };
+        let zoom = if compare.zoom.fit { "Fit".to_string() } else { compare.zoom_words() };
+        let item = Item::Pill { words: zoom, key: "z", on: !compare.zoom.fit, hit: Hit::Zoom };
         right -= pad / 2 + item.width(text, px);
         item.draw(canvas, text, px, right, py, pill_h, mouse, drawn);
         right -= pad;
@@ -1348,15 +1631,18 @@ fn draw_pictures(compare: &mut Compare, names: &[String; 2], canvas: &mut Canvas
         } else {
             (down, [place[0], place[1] + down[3] + gap, place[2], down[3]])
         };
-        let (shown, dest) = shown_region(size, first, compare.zoom, compare.center);
-        let (_, dest2) = shown_region(size, second, compare.zoom, compare.center);
-        if let Some(frame) = compare.layer(0, &images[0], shown, (dest[2], dest[3]), compare.zoom) {
+        // The boxes first: the fitted scale is had from them.
+        compare.views = vec![(first, [0.0; 4], [0; 4]), (second, [0.0; 4], [0; 4])];
+        let scale = compare.scale_now();
+        let (shown, dest) = view_of(size, first, scale, compare.center);
+        let (_, dest2) = view_of(size, second, scale, compare.center);
+        compare.views = vec![(first, shown, dest), (second, shown, dest2)];
+        if let Some(frame) = compare.layer(0, &images[0], shown, (dest[2], dest[3])) {
             blit(canvas, &frame, dest);
         }
-        if let Some(frame) = compare.layer(1, &images[1], compare.second_shown(shown), (dest2[2], dest2[3]), compare.zoom) {
+        if let Some(frame) = compare.layer(1, &images[1], compare.second_shown(shown), (dest2[2], dest2[3])) {
             blit(canvas, &frame, dest2);
         }
-        compare.view = Some((shown, dest));
         if chrome {
             draw_hots(compare, canvas, text, px, shown, dest);
             draw_hots(compare, canvas, text, px, shown, dest2);
@@ -1366,11 +1652,12 @@ fn draw_pictures(compare: &mut Compare, names: &[String; 2], canvas: &mut Canvas
         return;
     }
 
-    let (shown, dest) = shown_region(size, place, compare.zoom, compare.center);
-    compare.view = Some((shown, dest));
+    compare.views = vec![(place, [0.0; 4], [0; 4])];
+    let (shown, dest) = view_of(size, place, compare.scale_now(), compare.center);
+    compare.views = vec![(place, shown, dest)];
     let frame_size = (dest[2], dest[3]);
-    let first = |compare: &Compare| compare.layer(0, &images[0], shown, frame_size, compare.zoom);
-    let second = |compare: &Compare| compare.layer(1, &images[1], compare.second_shown(shown), frame_size, compare.zoom);
+    let first = |compare: &Compare| compare.layer(0, &images[0], shown, frame_size);
+    let second = |compare: &Compare| compare.layer(1, &images[1], compare.second_shown(shown), frame_size);
     let mut tags: Vec<(usize, bool)> = Vec::new();
     match compare.mode {
         _ if compare.holding => {
@@ -1397,7 +1684,7 @@ fn draw_pictures(compare: &mut Compare, names: &[String; 2], canvas: &mut Canvas
         Mode::Difference => match compare.difference_now().cloned() {
             Some(image) => {
                 let look = 2 + compare.amp * 2 + u32::from(compare.gray);
-                if let Some(frame) = compare.layer(look, &image, shown, frame_size, compare.zoom) {
+                if let Some(frame) = compare.layer(look, &image, shown, frame_size) {
                     blit(canvas, &frame, dest);
                 }
             }
@@ -1439,11 +1726,20 @@ fn draw_pictures(compare: &mut Compare, names: &[String; 2], canvas: &mut Canvas
     for (which, right) in tags {
         tag(canvas, text, which, dest, right);
     }
-    if chrome && compare.zoom > 0 {
-        let words = "click again · whole picture";
+    if chrome && !compare.zoom.fit {
+        let words = "click · whole picture";
         let w = text.width(words, small) + pad;
         canvas.round_fill(place[0] + place[2] - w - pad / 2, place[1] + pad / 2, w, small_line + pad / 2, pad / 3, 0x0C0C0C, 190);
         text.draw(canvas, place[0] + place[2] - w, place[1] + pad / 2 + pad / 4, small, HEAD_COLOR, words);
+    }
+    // With the UI away, the zoom told for a moment as it changes.
+    if !chrome && compare.zoom.told.is_some_and(|until| until > Instant::now()) {
+        let words = compare.zoom_words();
+        let w = text.width(&words, small) + pad * 2;
+        let h = small_line + pad * 2 / 3;
+        let (x, y) = (place[0] + (place[2] - w) / 2, place[1] + place[3] - h - pad * 2);
+        canvas.round_fill(x, y, w, h, h / 2, 0x0C0C0C, 200);
+        text.draw(canvas, x + pad, y + pad / 3, small, TEXT_COLOR, &words);
     }
 }
 
@@ -1567,21 +1863,40 @@ impl Item {
 }
 
 impl App {
-    /// The other of the two takes its turn, when flickering. When the
-    /// next turn is, for the event loop to wake for.
-    pub(super) fn tend_flicker(&mut self, now: Instant) -> Option<Instant> {
+    /// Compare's clock: the zoom a step further on its way, a frame at a
+    /// time; the other of the two taking its turn, when flickering; the
+    /// zoom's label let go. When next to wake for.
+    pub(super) fn tend_compare(&mut self, now: Instant) -> Option<Instant> {
         let compare = self.compare.as_mut()?;
-        if compare.paused || compare.mode != Mode::Flicker {
-            return None;
+        let mut due: Option<Instant> = None;
+        let mut redraw = false;
+        if compare.step_zoom(now) {
+            redraw = true;
+            due = Some(now + Duration::from_millis(8));
         }
-        let speed = Duration::from_millis(compare.speed);
-        let (side, due) = compare.flicker.as_mut()?;
-        if *due <= now {
-            *side = 1 - *side;
-            *due = now + speed;
+        if let Some(until) = compare.zoom.told {
+            if until <= now {
+                compare.zoom.told = None;
+                redraw = true;
+            } else {
+                due = Some(due.map_or(until, |at| at.min(until)));
+            }
+        }
+        if !compare.paused && compare.mode == Mode::Flicker {
+            let speed = Duration::from_millis(compare.speed);
+            if let Some((side, at)) = compare.flicker.as_mut() {
+                if *at <= now {
+                    *side = 1 - *side;
+                    *at = now + speed;
+                    redraw = true;
+                }
+                due = Some(due.map_or(*at, |d| d.min(*at)));
+            }
+        }
+        if redraw {
             self.redraw();
         }
-        self.compare.as_ref()?.flicker.map(|(_, due)| due)
+        due
     }
 }
 

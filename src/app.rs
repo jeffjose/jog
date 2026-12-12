@@ -302,14 +302,14 @@ pub enum Event {
     /// they are, and how long they took.
     BackFrames(u64, VecDeque<(f64, Vec<u32>)>, Duration),
     /// Two pictures to compare, decoded; and how near the second is.
-    CompareLoaded(u64, Result<[Arc<Frame>; 2], String>),
+    CompareLoaded(u64, Result<[Arc<compare::Mips>; 2], String>),
     CompareScore(u64, Option<f64>),
     /// What the two files are: format, quality, size on disk.
     CompareFacts(u64, Box<[compare::Facts; 2]>),
     /// How two pictures of a size differ: the numbers.
     CompareStats(u64, Arc<compare::Stats>),
     /// Where they differ, as a picture of its own, made as asked.
-    CompareDifference(u64, (u32, bool), Arc<Frame>),
+    CompareDifference(u64, (u32, bool), Arc<compare::Mips>),
     /// The picture of the difference saved, or not.
     CompareSaved(Result<String, String>),
     /// What a file was found to be made of, for the inspector.
@@ -4811,7 +4811,7 @@ impl App {
                 self.save_session();
             }
         }
-        let flicker_due = self.tend_flicker(now);
+        let flicker_due = self.tend_compare(now);
         // Inspect's panel for the file before, held up too long.
         let held_until = self.inspector.as_ref().and_then(|inspector| inspector.held_until());
         if held_until.is_some_and(|at| at <= now) {
