@@ -1449,7 +1449,7 @@ impl App {
             Key::Character("v") if control => {
                 let proxy = self.proxy.clone();
                 std::thread::spawn(move || {
-                    let picture = ops::clipboard_image().and_then(|png| image::load_from_memory_with_format(&png, image::ImageFormat::Png).ok());
+                    let picture = ops::clipboard_image().and_then(|png| jog_codec::load_as(&png, image::ImageFormat::Png).ok());
                     let _ = match picture {
                         Some(picture) => proxy.send_event(Event::EditPasteImage(picture.to_rgba8())),
                         None => match ops::clipboard() {
@@ -3953,8 +3953,7 @@ fn tesseract(picture: &image::RgbaImage, how: &[&str]) -> Result<(String, f32), 
     let gray = DynamicImage::ImageRgba8(picture.clone()).to_luma8();
     let times = if gray.height() < 1200 && gray.width() < 3000 { 2 } else { 1 };
     let gray = if times > 1 { image::imageops::resize(&gray, gray.width() * times, gray.height() * times, image::imageops::FilterType::CatmullRom) } else { gray };
-    let mut png = Vec::new();
-    DynamicImage::ImageLuma8(gray).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).map_err(|error| error.to_string())?;
+    let png = jog_codec::write_png(&DynamicImage::ImageLuma8(gray)).map_err(|error| error.to_string())?;
     let mut child = Command::new("tesseract").args(["stdin", "stdout"]).args(how).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| "no tesseract".to_string())?;
     let written = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(&png).is_ok());
     let output = child.wait_with_output().map_err(|error| error.to_string())?;

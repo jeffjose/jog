@@ -1018,10 +1018,11 @@ version = "0.1.1"
 dependencies = [
  "ab_glyph_rasterizer",
  "bytemuck",
- "fast_image_resize",
  "fontdue",
  "image",
  "jixel",
+ "jog-codec",
+ "jog-scale",
  "jxl-oxide",
  "kamadak-exif",
  "libc",
@@ -1029,9 +1030,7 @@ dependencies = [
  "memchr",
  "miniz_oxide 0.8.9",
  "mozjpeg",
- "ravif",
  "rayon",
- "rgb",
  "serde_json",
  "softbuffer",
  "ssimulacra2",
@@ -1040,6 +1039,24 @@ dependencies = [
  "vergen-gitcl",
  "webp",
  "winit",
+]
+
+[[package]]
+name = "jog-codec"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "jxl-oxide",
+ "ravif",
+ "rgb",
+]
+
+[[package]]
+name = "jog-scale"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "fast_image_resize",
 ]
 
 [[package]]

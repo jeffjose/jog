@@ -1434,7 +1434,7 @@ pub fn emoji(which: &str, side: u32) -> Option<Arc<(i32, i32, Vec<u32>)>> {
         if image.format != ttf_parser::RasterImageFormat::PNG {
             return None;
         }
-        let png = image::load_from_memory_with_format(image.data, image::ImageFormat::Png).ok()?.to_rgba8();
+        let png = jog_codec::load_as(image.data, image::ImageFormat::Png).ok()?.to_rgba8();
         let (wide, high) = (png.width() as i32, png.height() as i32);
         let h = side as i32;
         let w = (wide * h / high.max(1)).max(1);

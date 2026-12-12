@@ -34,12 +34,12 @@ pub fn read(path: &Path) -> Result<Picture, String> {
 /// What a file carries, from its bytes, read already; `path` for its name.
 pub fn from_bytes(path: &Path, bytes: &[u8]) -> Result<Picture, String> {
     let mut picture = Picture { bytes: bytes.len() as u64, ..Picture::default() };
-    let reader = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok();
-    picture.format = reader.as_ref().and_then(|reader| reader.format()).map(|format| format!("{format:?}").to_uppercase());
+    let says = jog_codec::guess(bytes);
+    picture.format = says.map(|format| format!("{format:?}").to_uppercase());
     if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jxl")) {
         picture.format = Some("JPEG XL".into());
     }
-    picture.size = reader.and_then(|reader| reader.into_dimensions().ok());
+    picture.size = jog_codec::size(bytes);
     if let Ok(exif) = exif::Reader::new().read_from_container(&mut std::io::Cursor::new(&bytes)) {
         for field in exif.fields() {
             let group = match (field.ifd_num, field.tag.context()) {
@@ -96,14 +96,12 @@ pub fn read_summary(path: &Path) -> Result<Summary, String> {
     }
     head.truncate(read);
 
-    let reader = image::ImageReader::new(std::io::Cursor::new(&head)).with_guessed_format().ok();
-    let mut format = reader.as_ref().and_then(|reader| reader.format()).map(|format| format!("{format:?}").to_uppercase());
+    let says = jog_codec::guess(&head);
+    let mut format = says.map(|format| format!("{format:?}").to_uppercase());
     if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jxl")) {
         format = Some("JPEG XL".into());
     }
-    let size = reader
-        .and_then(|reader| reader.into_dimensions().ok())
-        .or_else(|| image::ImageReader::open(path).ok().and_then(|r| r.with_guessed_format().ok()).and_then(|r| r.into_dimensions().ok()));
+    let size = jog_codec::size(&head).or_else(|| jog_codec::size_of_file(path));
 
     // Check for Ultra HDR only on JPEGs; read past 64 KiB only when the JPEG
     // header segments (before SOS 0xFFDA) did not finish inside `head`.

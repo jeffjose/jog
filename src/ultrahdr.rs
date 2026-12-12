@@ -95,7 +95,7 @@ pub fn find(bytes: &[u8]) -> Option<(Range<usize>, Meta)> {
 /// Decodes the gain map of an Ultra HDR file, if it is one.
 pub fn gain_map(bytes: &[u8]) -> Option<GainMap> {
     let (range, meta) = find(bytes)?;
-    let image = image::load_from_memory_with_format(&bytes[range], image::ImageFormat::Jpeg).ok()?.to_rgb8();
+    let image = jog_codec::load_as(&bytes[range], image::ImageFormat::Jpeg).ok()?.to_rgb8();
     Some(GainMap { image, meta })
 }
 

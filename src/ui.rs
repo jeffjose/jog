@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc;
 
-use fast_image_resize as fir;
+use jog_scale::{Filter, Scaler};
 use rayon::prelude::*;
 
 use crate::frame::Frame;
@@ -818,17 +818,14 @@ fn shrink(frame: &Frame, w: u32, h: u32) -> Option<Vec<u32>> {
     if w >= frame.width && h >= frame.height {
         return None;
     }
-    let source = fir::images::ImageRef::new(frame.width, frame.height, bytemuck::cast_slice(&frame.pixels), fir::PixelType::U8x4).ok()?;
     let mut pixels = vec![0u32; w as usize * h as usize];
-    let mut target = fir::images::Image::from_slice_u8(w, h, bytemuck::cast_slice_mut(&mut pixels), fir::PixelType::U8x4).ok()?;
-    let options = fir::ResizeOptions::new()
-        .resize_alg(fir::ResizeAlg::Convolution(fir::FilterType::CatmullRom))
-        // The fourth byte is padding, not alpha.
-        .use_alpha(false);
+    let scale = |scaler: &mut Scaler| {
+        scaler.scale(&frame.pixels, (frame.width, frame.height), None, &mut pixels, (w, h), Filter::CatmullRom)
+    };
     if w as usize * h as usize <= 512 * 512 && frame.pixels.len() <= 1024 * 1024 {
-        crate::render::with_small_resizer(|resizer| resizer.resize(&source, &mut target, &options)).ok()?;
+        crate::render::with_small_scaler(scale).ok()?;
     } else {
-        crate::render::with_resizer(|resizer| resizer.resize(&source, &mut target, &options)).ok()?;
+        crate::render::with_scaler(scale).ok()?;
     }
     Some(pixels)
 }

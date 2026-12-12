@@ -4,12 +4,9 @@
 //! and shrunk to fit the box. For other programs that show a file: jot's
 //! card for a path it underlines.
 
-use std::io::{Cursor, Write};
+use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
-
-use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-use image::{ExtendedColorType, ImageEncoder};
 
 use crate::decode;
 
@@ -26,11 +23,7 @@ pub fn parse_size(text: &str) -> Option<(u32, u32)> {
 /// The thumbnail of `path` fitting `size`, as PNG bytes.
 pub fn make(path: &Path, size: (u32, u32)) -> Result<Vec<u8>, String> {
     let rgb = decode::read_thumbnail_rgb(path, size, 0x000000).map_err(|e| e.to_string())?;
-    let mut bytes = Vec::with_capacity(rgb.as_raw().len() / 2);
-    PngEncoder::new_with_quality(Cursor::new(&mut bytes), CompressionType::Fast, FilterType::Sub)
-        .write_image(rgb.as_raw(), rgb.width(), rgb.height(), ExtendedColorType::Rgb8)
-        .map_err(|e| e.to_string())?;
-    Ok(bytes)
+    jog_codec::write_png_fast(&rgb).map_err(|e| e.to_string())
 }
 
 /// `jog --thumb WxH FILE`, its arguments after the first.

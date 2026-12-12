@@ -10,10 +10,9 @@
 //! encoded again.
 
 use std::fs::OpenOptions;
-use std::io::{Cursor, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use image::codecs::png::PngEncoder;
 use image::DynamicImage;
 
 use crate::decode::{self, Result};
@@ -296,23 +295,7 @@ fn encode_inner(image: &DynamicImage, source: Option<&[u8]>, format: Format, set
             }
             .map_err(|error| format!("JPEG XL: {error:?}"))?
         }
-        Format::Avif => {
-            use rgb::FromSlice;
-            let avif = &settings.avif;
-            let depth = if avif.depth >= 10 { ravif::BitDepth::Ten } else { ravif::BitDepth::Eight };
-            let encoder = ravif::Encoder::new().with_quality(avif.quality).with_alpha_quality(avif.quality).with_speed(avif.speed).with_bit_depth(depth);
-            let encoded = match alpha {
-                true => {
-                    let rgba = image.to_rgba8();
-                    encoder.encode_rgba(ravif::Img::new(rgba.as_raw().as_rgba(), width, height))
-                }
-                false => {
-                    let rgb = image.to_rgb8();
-                    encoder.encode_rgb(ravif::Img::new(rgb.as_raw().as_rgb(), width, height))
-                }
-            };
-            encoded.map_err(|error| format!("AVIF: {error}"))?.avif_file
-        }
+        Format::Avif => jog_codec::write_avif(image, alpha, settings.avif.quality, settings.avif.speed, settings.avif.depth)?,
         Format::Jpeg => {
             let jpeg = &settings.jpeg;
             let rgb = decode::flatten(image.clone(), JPEG_BACKGROUND);
@@ -332,11 +315,7 @@ fn encode_inner(image: &DynamicImage, source: Option<&[u8]>, format: Format, set
             started.write_scanlines(rgb.as_raw())?;
             started.finish()?
         }
-        Format::Png => {
-            let mut bytes = Vec::new();
-            image.write_with_encoder(PngEncoder::new(Cursor::new(&mut bytes)))?;
-            bytes
-        }
+        Format::Png => jog_codec::write_png(image)?,
         Format::WebP => {
             let webp = &settings.webp;
             let mut config = webp::WebPConfig::new().map_err(|()| "WebP: no encoder settings")?;
@@ -436,12 +415,9 @@ pub fn trial_score(flat: &image::RgbImage, trial: &Trial) -> Option<f64> {
 
 fn decode_encoded(bytes: &[u8], format: Format) -> Option<DynamicImage> {
     match format {
-        Format::Jxl => {
-            let decoder = jxl_oxide::integration::JxlDecoder::new(Cursor::new(bytes)).ok()?;
-            DynamicImage::from_decoder(decoder).ok()
-        }
+        Format::Jxl => jog_codec::jxl(bytes).ok().map(|(image, _)| image),
         Format::Avif => crate::heif::decode(bytes).ok(),
-        _ => image::load_from_memory(bytes).ok(),
+        _ => jog_codec::load(bytes).ok(),
     }
 }
 
@@ -568,6 +544,7 @@ fn size(path: &Path) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
     use super::*;
     use image::{Rgb, RgbImage, Rgba, RgbaImage};
 

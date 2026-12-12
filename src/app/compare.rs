@@ -954,7 +954,7 @@ impl App {
         let proxy = self.proxy.clone();
         self.toast(format!("Saving {file}…"));
         std::thread::spawn(move || {
-            let said = image_of(&image).save(&to).map(|()| format!("Saved {file}")).map_err(|error| error.to_string());
+            let said = jog_codec::save(&image_of(&image).into(), &to).map(|()| format!("Saved {file}")).map_err(|error| error.to_string());
             let _ = proxy.send_event(Event::CompareSaved(said));
         });
     }

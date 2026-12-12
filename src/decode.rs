@@ -1,13 +1,13 @@
 use std::error::Error;
-use std::io::Cursor;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use fast_image_resize as fir;
+use jog_codec::Picture;
+use jog_scale::{Filter, Scaler};
 use rayon::prelude::*;
 use image::metadata::Orientation;
-use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageReader, RgbImage, RgbaImage};
+use image::{DynamicImage, RgbImage, RgbaImage};
 use memchr::memmem;
 
 use crate::files;
@@ -202,9 +202,7 @@ fn decode_bytes(path: &Path, bytes: &[u8], target: Option<(u32, u32)>, user_tran
         return image.or_else(|error| ffmpeg_image(path).and_then(|bmp| decode_bmp_fast(&bmp)).map_err(|_| error)).map(Decoded::still);
     }
     if files::is_jxl(path) {
-        let mut decoder = jxl_oxide::integration::JxlDecoder::new(Cursor::new(bytes))?;
-        let orientation = decoder.orientation()?;
-        return Ok(Decoded::still((DynamicImage::from_decoder(decoder)?, orientation)));
+        return Ok(Decoded::still(jog_codec::jxl(bytes)?));
     }
     if files::is_raw(path) {
         return decode_raw_preview(bytes, target, user_transform, thumbnail);
@@ -219,54 +217,45 @@ fn decode_bytes(path: &Path, bytes: &[u8], target: Option<(u32, u32)>, user_tran
     }
     // TGA has no signature and ICO's is ambiguous, so the content is not
     // always enough to tell the format; the extension settles it.
-    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-    if reader.format().is_none() {
-        reader.set_format(image::ImageFormat::from_path(path)?);
-    }
+    let format = match jog_codec::guess(bytes) {
+        Some(format) => format,
+        None => image::ImageFormat::from_path(path)?,
+    };
     use image::ImageFormat::{Gif, Png, WebP};
-    match reader.format() {
-        Some(Gif) => {
-            let frames = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))?.into_frames();
-            if let Some(decoded) = decode_animation(frames)? {
+    match format {
+        Gif => {
+            if let Some(decoded) = decode_animation(jog_codec::gif_frames(bytes)?)? {
                 return Ok(decoded);
             }
         }
-        Some(Png) => {
-            let mut decoder = image::codecs::png::PngDecoder::new(Cursor::new(bytes))?;
-            if decoder.is_apng()? {
-                if let Some(decoded) = decode_animation(decoder.apng()?.into_frames())? {
+        Png => match jog_codec::png(bytes)? {
+            Picture::Still(still) => return Ok(Decoded::still(still)),
+            Picture::Moving(frames) => {
+                if let Some(decoded) = decode_animation(frames)? {
                     return Ok(decoded);
                 }
-                let mut decoder = image::codecs::png::PngDecoder::new(Cursor::new(bytes))?;
-                let orientation = decoder.orientation()?;
-                return Ok(Decoded::still((DynamicImage::from_decoder(decoder)?, orientation)));
+                return Ok(Decoded::still(jog_codec::png_still(bytes)?));
             }
-            let orientation = decoder.orientation()?;
-            return Ok(Decoded::still((DynamicImage::from_decoder(decoder)?, orientation)));
-        }
-        Some(WebP) => {
+        },
+        WebP => {
             // Static WebP decoded via libwebp (C + SIMD), which is 5-10x faster
             // than the pure-Rust fallback; animated WebP uses `image-webp`.
             if let Some(decoded) = decode_webp_fast(bytes) {
                 return Ok(decoded);
             }
-            let mut decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))?;
-            if decoder.has_animation() {
-                if let Some(decoded) = decode_animation(decoder.into_frames())? {
-                    return Ok(decoded);
+            match jog_codec::webp(bytes)? {
+                Picture::Still(still) => return Ok(Decoded::still(still)),
+                Picture::Moving(frames) => {
+                    if let Some(decoded) = decode_animation(frames)? {
+                        return Ok(decoded);
+                    }
+                    return Ok(Decoded::still(jog_codec::webp_still(bytes)?));
                 }
-                let mut decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))?;
-                let orientation = decoder.orientation()?;
-                return Ok(Decoded::still((DynamicImage::from_decoder(decoder)?, orientation)));
             }
-            let orientation = decoder.orientation()?;
-            return Ok(Decoded::still((DynamicImage::from_decoder(decoder)?, orientation)));
         }
         _ => {}
     }
-    let mut decoder = reader.into_decoder()?;
-    let orientation = decoder.orientation()?;
-    Ok(Decoded::still((DynamicImage::from_decoder(decoder)?, orientation)))
+    Ok(Decoded::still(jog_codec::still(bytes, Some(format))?))
 }
 
 /// Decodes a JPEG using libjpeg/mozjpeg IDCT sub-scaling (`num/8`) when the
@@ -551,9 +540,7 @@ pub fn open(path: &Path) -> Result<DynamicImage> {
 }
 
 fn decode(bytes: &[u8]) -> Result<(DynamicImage, Orientation)> {
-    let mut decoder = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?.into_decoder()?;
-    let orientation = decoder.orientation()?;
-    Ok((DynamicImage::from_decoder(decoder)?, orientation))
+    jog_codec::still(bytes, None)
 }
 
 /// Camera RAW files carry camera-rendered JPEG previews. Showing one is far
@@ -729,19 +716,14 @@ pub fn shrink(frame: &Frame, bounds: (u32, u32)) -> Result<Frame> {
     if (width, height) == (frame.width, frame.height) {
         return Ok(Frame::still(width, height, frame.native, frame.pixels.clone()));
     }
-    let source =
-        fir::images::ImageRef::new(frame.width, frame.height, bytemuck::cast_slice(&frame.pixels), fir::PixelType::U8x4)?;
     let mut pixels = vec![0u32; width as usize * height as usize];
-    let mut target =
-        fir::images::Image::from_slice_u8(width, height, bytemuck::cast_slice_mut(&mut pixels), fir::PixelType::U8x4)?;
-    let options = fir::ResizeOptions::new()
-        .resize_alg(fir::ResizeAlg::Convolution(fir::FilterType::Lanczos3))
-        // The fourth byte is padding, not alpha.
-        .use_alpha(false);
+    let scale = |scaler: &mut Scaler| {
+        scaler.scale(&frame.pixels, (frame.width, frame.height), None, &mut pixels, (width, height), Filter::Lanczos3)
+    };
     if width as usize * height as usize <= 512 * 512 {
-        render::with_small_resizer(|resizer| resizer.resize(&source, &mut target, &options))?;
+        render::with_small_scaler(scale)?;
     } else {
-        render::with_resizer(|resizer| resizer.resize(&source, &mut target, &options))?;
+        render::with_scaler(scale)?;
     }
     Ok(Frame::still(width, height, frame.native, pixels))
 }
@@ -946,34 +928,25 @@ pub(crate) fn to_pixels(rgb: &RgbImage) -> Vec<u32> {
 
 /// Shrinks an image with the sharper filter.
 fn resize(src: &RgbImage, (width, height): (u32, u32)) -> Result<RgbImage> {
-    let view = fir::images::ImageRef::new(src.width(), src.height(), src.as_raw(), fir::PixelType::U8x3)?;
-    let mut dst = fir::images::Image::new(width, height, fir::PixelType::U8x3);
-    let options = fir::ResizeOptions::new().resize_alg(fir::ResizeAlg::Convolution(fir::FilterType::Lanczos3));
-    if width as usize * height as usize <= 512 * 512 && src.width() as usize * src.height() as usize <= 1024 * 1024 {
-        render::with_small_resizer(|resizer| resizer.resize(&view, &mut dst, &options))?;
-    } else {
-        render::with_resizer(|resizer| resizer.resize(&view, &mut dst, &options))?;
-    }
-    Ok(RgbImage::from_raw(width, height, dst.into_vec()).expect("buffer matches dimensions"))
+    let from = (src.width(), src.height());
+    let small = width as usize * height as usize <= 512 * 512 && from.0 as usize * from.1 as usize <= 1024 * 1024;
+    let scale = |scaler: &mut Scaler| scaler.scale_rgb(src.as_raw(), from, (width, height), Filter::Lanczos3);
+    let pixels = if small { render::with_small_scaler(scale) } else { render::with_scaler(scale) }?;
+    Ok(RgbImage::from_raw(width, height, pixels).expect("buffer matches dimensions"))
 }
 
 /// Enlarges `0RGB` pixels, with the filter that does not ring around hard
 /// edges: what showing a small image larger used to do on the way to the
 /// screen, and so looks the same.
-fn enlarge(pixels: &[u32], (w, h): (u32, u32), (width, height): (u32, u32)) -> Result<Vec<u32>> {
-    let source = fir::images::ImageRef::new(w, h, bytemuck::cast_slice(pixels), fir::PixelType::U8x4)?;
+fn enlarge(pixels: &[u32], from: (u32, u32), (width, height): (u32, u32)) -> Result<Vec<u32>> {
     let mut out = vec![0u32; width as usize * height as usize];
-    let mut target = fir::images::Image::from_slice_u8(width, height, bytemuck::cast_slice_mut(&mut out), fir::PixelType::U8x4)?;
-    let options = fir::ResizeOptions::new()
-        .resize_alg(fir::ResizeAlg::Convolution(fir::FilterType::CatmullRom))
-        // The fourth byte is padding, not alpha.
-        .use_alpha(false);
-    render::with_resizer(|resizer| resizer.resize(&source, &mut target, &options))?;
+    render::with_scaler(|scaler| scaler.scale(pixels, from, None, &mut out, (width, height), Filter::CatmullRom))?;
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
     use super::*;
     use image::{ImageFormat, Rgb};
 

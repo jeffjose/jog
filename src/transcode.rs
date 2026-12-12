@@ -688,7 +688,7 @@ fn frame_at(path: &Path, at: f64, filters: &str) -> Result<image::RgbImage, Stri
     if !output.status.success() || output.stdout.is_empty() {
         return Err(String::from_utf8_lossy(&output.stderr).lines().last().unwrap_or("no frame").to_string());
     }
-    image::load_from_memory_with_format(&output.stdout, image::ImageFormat::Png).map(|picture| picture.to_rgb8()).map_err(|error| error.to_string())
+    jog_codec::load_as(&output.stdout, image::ImageFormat::Png).map(|picture| picture.to_rgb8()).map_err(|error| error.to_string())
 }
 
 /// What a video is, as the Convert window says it: how long, and whether

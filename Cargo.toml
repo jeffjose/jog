@@ -5,11 +5,19 @@ edition = "2021"
 description = "An extremely fast, lightweight image viewer"
 license = "MIT"
 
+[workspace]
+members = ["crates/*"]
+
 [dependencies]
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
-image = { version = "0.25.5", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff", "tga", "ico", "qoi", "hdr", "exr", "dds", "ff", "pnm"] }
-fast_image_resize = { version = "6", features = ["rayon", "bytemuck"] }
+# The formats it reads and writes are asked for in crates/codec.
+image = { version = "0.25.5", default-features = false }
+# Decoders and encoders, in a crate of their own so as not to be compiled
+# again with jog.
+jog-codec = { path = "crates/codec" }
+# Scaling, in a crate of its own so as not to be compiled again with jog.
+jog-scale = { path = "crates/scale" }
 memchr = "2"
 fontdue = "0.9"
 # Emoji are pictures kept in the system's color emoji font, read with this.
@@ -22,13 +30,10 @@ toml = { version = "1", default-features = false, features = ["parse", "serde", 
 libloading = "0.9"
 libc = "0.2"
 rayon = "1"
-jxl-oxide = { version = "0.12.6", features = ["image"] }
 # Encoders for Convert, all built from source with no tools beyond a C
 # compiler: rav1e's and mozjpeg's assembly would need NASM, so they go
 # without it.
 jixel = "0.5.2"
-ravif = { version = "0.13", default-features = false, features = ["threading"] }
-rgb = "0.8"
 mozjpeg = { version = "0.10", default-features = false, features = ["parallel"] }
 webp = { version = "0.3.1", default-features = false }
 # How near a converted picture is to the original, for the Convert panel.
@@ -49,6 +54,9 @@ strip = true
 # Decoding in an unoptimised build is unusably slow.
 [profile.dev.package."*"]
 opt-level = 3
+
+[dev-dependencies]
+jxl-oxide = { version = "0.12.6", features = ["image"] }
 
 [build-dependencies]
 vergen-gitcl = "10.0.3"

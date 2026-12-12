@@ -423,7 +423,7 @@ fn read_reply(output: &mut impl Read) -> std::io::Result<(u64, Reply)> {
 }
 
 fn unjpeg(bytes: &[u8], width: u32, height: u32) -> Option<Vec<u32>> {
-    let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg).ok()?.into_rgb8();
+    let image = jog_codec::load_as(bytes, image::ImageFormat::Jpeg).ok()?.into_rgb8();
     if image.dimensions() != (width, height) {
         return None;
     }

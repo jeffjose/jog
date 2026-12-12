@@ -1,0 +1,9 @@
+[package]
+name = "jog-scale"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+fast_image_resize = { version = "6", features = ["rayon", "bytemuck"] }
+bytemuck = "1"
