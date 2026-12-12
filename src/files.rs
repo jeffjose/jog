@@ -50,6 +50,13 @@ fn classify_ext(ext: &str) -> ExtKind {
 }
 
 fn kind_of(path: &Path) -> ExtKind {
+    // A web address is what its first bytes were found to be.
+    if is_url(path) {
+        let probed = PROBED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(kind) = probed.as_ref().and_then(|probed| probed.get(path)) {
+            return *kind;
+        }
+    }
     extension(path).map_or(ExtKind::Other, classify_ext)
 }
 
@@ -65,25 +72,63 @@ pub fn is_url(path: &Path) -> bool {
 }
 
 /// A file's extension; for a web address, of the last part of its path,
-/// whatever comes after it (`?w=800`, `#t=10`). Where that has none, the
-/// format its query names, as image hosts write it:
-/// `/media/HZGV6O?format=jpg&name=large`, `?fm=webp`.
+/// whatever comes after it (`?w=800`, `#t=10`).
 fn extension(path: &Path) -> Option<&str> {
     if !is_url(path) {
         return path.extension().and_then(|e| e.to_str());
     }
     let text = path.to_str()?;
-    let (before, query) = text.split_once('?').map_or((text, ""), |(before, after)| (before, after));
-    let before = before.split('#').next()?;
-    let (_, last) = before.rsplit_once('/')?;
-    if let Some(ext) = last.rsplit_once('.').map(|(_, ext)| ext).filter(|ext| !ext.is_empty()) {
-        return Some(ext);
+    let text = text.split(['?', '#']).next()?;
+    let (_, last) = text.rsplit_once('/')?;
+    last.rsplit_once('.').map(|(_, ext)| ext).filter(|ext| !ext.is_empty())
+}
+
+/// What each web address named was found to be, by its first bytes.
+static PROBED: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, ExtKind>>> = std::sync::Mutex::new(None);
+
+/// Looks at what each web address is: the first bytes of it fetched, and a
+/// picture if they are one jog knows, whatever its name says; else a video
+/// or a page with one, for the player. All at once, each on its own thread.
+pub fn probe_urls(paths: &[PathBuf]) {
+    let urls: Vec<PathBuf> = paths.iter().filter(|path| is_url(path)).cloned().collect();
+    let found: Vec<(PathBuf, ExtKind)> = std::thread::scope(|scope| {
+        let probes: Vec<_> = urls.iter().map(|url| scope.spawn(move || (url.clone(), probe_url(url)))).collect();
+        probes.into_iter().filter_map(|probe| probe.join().ok()).collect()
+    });
+    let mut probed = PROBED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    probed.get_or_insert_with(Default::default).extend(found);
+}
+
+/// The kind of what a web address points at, by its first bytes.
+fn probe_url(url: &Path) -> ExtKind {
+    use std::io::Read;
+    // The start asked for alone; a server that sends the whole anyway is
+    // read no further than that, and let go.
+    let child = std::process::Command::new("curl")
+        .args(["-sL", "--max-time", "15", "-r", "0-255", "--"])
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let Ok(mut child) = child else { return ExtKind::Video };
+    let mut head = Vec::with_capacity(256);
+    if let Some(out) = child.stdout.take() {
+        let _ = out.take(256).read_to_end(&mut head);
     }
-    let query = query.split('#').next()?;
-    query.split('&').find_map(|pair| {
-        let (key, value) = pair.split_once('=')?;
-        (matches!(key, "format" | "fm" | "ext") && !value.is_empty()).then_some(value)
-    })
+    let _ = child.kill();
+    let _ = child.wait();
+    kind_of_bytes(&head)
+}
+
+/// A picture's kind by its first bytes; anything else, for the player.
+fn kind_of_bytes(head: &[u8]) -> ExtKind {
+    match sniff(head) {
+        Some("JPEG XL") => ExtKind::Jxl,
+        Some("AVIF" | "HEIC" | "HEIF") => ExtKind::Heif,
+        Some(_) => ExtKind::Raster,
+        None => ExtKind::Video,
+    }
 }
 
 /// The bytes of a file, or of what a web address points at, fetched with
@@ -750,11 +795,15 @@ mod tests {
         assert!(is_video(&url("https://www.youtube.com/watch?v=aqz-KE-bpKQ")));
         assert!(is_video(&url("https://www.reddit.com/r/videos/comments/abc/some.title/")));
         assert!(is_video(&url("https://example.com")));
-        // An image host that names the format in its query.
-        assert!(has_ext(&url("https://pbs.twimg.com/media/HZGV6OnWMAAZAN2?format=jpg&name=large"), RASTER_EXTS));
-        assert!(!is_video(&url("https://pbs.twimg.com/media/HZGV6OnWMAAZAN2?format=jpg&name=large")));
-        assert!(has_ext(&url("https://images.example.com/abc?w=800&fm=webp"), RASTER_EXTS));
-        assert!(is_video(&url("https://www.youtube.com/watch?v=aqz-KE-bpKQ&format=x")));
+        // What a web address is goes by its first bytes, once looked at:
+        // a picture whatever its name, a page for the player.
+        assert!(kind_of_bytes(b"\xFF\xD8\xFF\xE0rest") == ExtKind::Raster);
+        assert!(kind_of_bytes(b"<!doctype html><html>") == ExtKind::Video);
+        assert!(kind_of_bytes(b"") == ExtKind::Video);
+        let twitter = url("https://pbs.twimg.com/media/HZGV6OnWMAAZAN2?format=jpg&name=large");
+        assert!(is_video(&twitter));
+        PROBED.lock().unwrap().get_or_insert_with(Default::default).insert(twitter.clone(), kind_of_bytes(b"\xFF\xD8\xFF\xE0"));
+        assert!(!is_video(&twitter));
     }
 
     #[test]

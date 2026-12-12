@@ -183,6 +183,9 @@ fn main() -> ExitCode {
     // threads and coming in as they are: unless what was asked for needs
     // all of them first, as a file to start at, a filter, a conversion or
     // --info do.
+    // Web addresses named: what each is, from its first bytes, before
+    // anything is listed or opened.
+    files::probe_urls(&options.paths);
     let whole_first = options.listing.start_at.is_some() || options.filter.is_some() || options.convert_to.is_some() || options.info;
     let mut scanning = None;
     let playlist = if whole_first {
