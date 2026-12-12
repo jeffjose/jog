@@ -1027,6 +1027,28 @@ pub const WALL_MENU: &[Option<MenuItem>] = &[
 
 /// The menu for a row of the file list, on a right click: what the grid
 /// has for a picture, without what is only of the grid.
+/// One of the two in Compare, from its name at the top: what can be done
+/// to that file, Compare staying up, or opening it leaving Compare for it.
+pub const COMPARE_FILE_MENU: &[Option<MenuItem>] = &[
+    item("Open", "", Command::OpenFromGrid),
+    item("Convert…", "", Command::ConvertPanel),
+    submenu("Convert to", CONVERT_PICTURE, Applies::Images),
+    None,
+    item("Copy to folder", "", Command::CopyTo),
+    item("Move to folder", "", Command::MoveTo),
+    item("Copy to…", "", Command::CopyToAsk),
+    item("Move to…", "", Command::MoveToAsk),
+    item("Rename", "", Command::Rename),
+    None,
+    item("Copy file name", "", Command::CopyName),
+    item("Copy full path", "", Command::CopyPath),
+    item("Copy for the shell", "", Command::CopyShell),
+    item("Run a command on it…", "", Command::Shell),
+    None,
+    item("Move to trash", "", Command::Trash),
+    item("Delete…", "", Command::Delete),
+];
+
 pub const LIST_MENU: &[Option<MenuItem>] = &[
     video_item("Play", "Enter", Command::PlayFromGrid),
     image_item("Open", "Enter", Command::OpenFromGrid),

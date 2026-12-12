@@ -994,6 +994,11 @@ impl App {
             }
         }
         text_block(canvas, &mut text, &error, px, |w, h| ((width - w) / 2, (height - h) / 2));
+        // Compare fills the window: under the menus and boxes that come up
+        // over it, as a file's menu from its name at the top does.
+        if self.compare.is_some() {
+            self.draw_compare(canvas, &mut text, px);
+        }
         // A menu or a box comes up over a moment: what was there is kept
         // and laid back over it, less and less. It is well on its way from
         // the first frame, so that nothing seems to wait.
@@ -1012,9 +1017,6 @@ impl App {
         }
         if self.video_panel.is_some() {
             self.draw_video_panel(canvas, &mut text, px);
-        }
-        if self.compare.is_some() {
-            self.draw_compare(canvas, &mut text, px);
         }
         if self.track_picker.is_some() {
             self.draw_track_picker(canvas, &mut text, px);

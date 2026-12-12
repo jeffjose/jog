@@ -2275,7 +2275,9 @@ impl App {
     /// Files a file command applies to: the marked ones in list order, or
     /// the focused one when nothing is marked.
     fn targets(&self) -> Vec<usize> {
-        if self.marks.is_empty() {
+        // From a file's menu in Compare, that file alone: the two compared
+        // are often the two marked, and Delete there is for one of them.
+        if self.marks.is_empty() || (self.compare.is_some() && self.row_target.is_some()) {
             return vec![self.list[self.focus()]];
         }
         self.list.iter().copied().filter(|id| self.marks.contains(id)).collect()
@@ -2876,6 +2878,11 @@ impl App {
 
     fn execute(&mut self, command: Command, event_loop: &ActiveEventLoop) {
         use Command::*;
+        // Opening one of the two compared, or its Convert panel, from its
+        // menu leaves Compare for it.
+        if self.compare.is_some() && self.row_target.is_some() && matches!(command, OpenFromGrid | PlayFromGrid | ConvertPanel) {
+            self.compare = None;
+        }
         match command {
             Next => self.step(true),
             Previous => self.step(false),

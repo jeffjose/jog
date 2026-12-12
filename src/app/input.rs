@@ -59,7 +59,7 @@ impl App {
         if self.video_panel.is_some() {
             return self.video_panel_key(key);
         }
-        if self.compare.is_some() {
+        if self.compare.is_some() && self.menu.is_none() {
             return self.compare_keys(key, numpad, event_loop);
         }
         if self.track_editor.is_some() {
@@ -171,7 +171,7 @@ impl App {
         }
         // Over the Convert panel the pointer moves the divider and lights
         // up what it is on; nothing behind the panel sees it.
-        if self.compare.is_some() {
+        if self.compare.is_some() && self.menu.is_none() {
             return self.compare_motion(x, y);
         }
         if self.convert_panel.is_some() || self.video_panel.is_some() || self.compare.is_some() {
@@ -528,7 +528,7 @@ impl App {
             }
             return;
         }
-        if self.compare.is_some() {
+        if self.compare.is_some() && self.menu.is_none() {
             match (button, pressed) {
                 (MouseButton::Left, true) => self.compare_press(x, y),
                 (MouseButton::Left, false) => self.compare_release(x, y),

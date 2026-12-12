@@ -455,6 +455,8 @@ enum Hit {
     Hot(usize),
     Copy,
     Save,
+    /// One of the two, by its name at the top: its menu.
+    File(usize),
 }
 
 /// The button held down on the pictures: a pan when it moves, a look
@@ -989,7 +991,7 @@ impl App {
         if passes_compare(&command) {
             self.execute(command, event_loop);
         } else {
-            self.toast("Not in Compare  ·  Esc first");
+            self.toast("Not in Compare  ·  a name at the top for its menu");
         }
     }
 
@@ -1174,6 +1176,19 @@ impl App {
                 return;
             }
             Some(Hit::Save) => return self.save_difference(),
+            // The file's menu, under its name: what it does is to that
+            // file alone.
+            Some(Hit::File(which)) => {
+                let id = compare.ids[which];
+                let rect = compare.drawn.iter().find(|(hit, _)| *hit == Hit::File(which)).map(|(_, rect)| *rect);
+                let Some(at) = self.list.iter().position(|had| *had == id) else { return };
+                self.row_target = Some(at);
+                let corner = rect.map_or((x as i32, y as i32), |[left, top, _, h]| (left, top + h + 4));
+                // Untitled, so that it opens under the name rather than in
+                // the middle of the window.
+                self.menu = Some(self.build_menu(commands::COMPARE_FILE_MENU, None, corner));
+                return self.redraw();
+            }
             None if in_rect((x, y), compare.place) => compare.press = Some(Press::Picture { from: (x, y), center: compare.center, moved: false }),
             None => return,
         }
@@ -1245,6 +1260,11 @@ impl App {
 
     pub(super) fn draw_compare(&mut self, canvas: &mut Canvas, text: &mut Text, px: u32) {
         let Some(mut compare) = self.compare.take() else { return };
+        // One of the two trashed, deleted or taken off the list from its
+        // menu: nothing left to compare it with.
+        if compare.ids.iter().any(|id| !self.list.contains(id)) {
+            return self.redraw();
+        }
         let names = compare.ids.map(|id| self.name_of(id));
         self.paint_compare(&mut compare, &names, canvas, text, px);
         // The app's toasts are drawn before, under Compare: its own, and
@@ -1388,40 +1408,56 @@ impl App {
         let change = (compare.bytes[1] as f64 / compare.bytes[0].max(1) as f64 - 1.0) * 100.0;
         let change_words = if change.abs() < 0.5 { "same size".to_string() } else { format!("{change:+.0}%").replace('-', "−") };
         let change_color = if change.abs() < 0.5 { DIM_TEXT_COLOR } else if change > 0.0 { MARK_COLOR } else { KEPT_COLOR };
-        // With little room, the names alone.
-        let full = |which: usize, text: &mut Text| text.width_strong(&names[which], px) + text.width(&meta(which), small) + pad * 3;
-        let wide = x + full(0, text) + full(1, text) + text.width(&change_words, small) + pad * 4 + pill_h < modes_left;
-        let chip = |canvas: &mut Canvas, text: &mut Text, x: i32, which: usize| -> i32 {
-            let badge = line - pad / 4;
-            let meta_words = if wide { meta(which) } else { String::new() };
-            let extra = if which == 1 && wide { text.width(&change_words, small) + pad * 3 / 4 } else { 0 };
-            let w = pad / 3 + badge + pad / 2 + text.width_strong(&names[which], px) + if wide { pad * 2 / 3 + text.width(&meta_words, small) } else { 0 } + extra + pad * 2 / 3;
-            canvas.round_fill(x, py, w, pill_h, pad / 2, 0x16171B, 256);
-            canvas.round_outline(x, py, w, pill_h, pad / 2, 1, MENU_EDGE_COLOR);
+        // The two of a width, side by side: as wide as the wider needs, and
+        // no wider than half the room left of the modes. Short of room, the
+        // details go first, then the name is cut in the middle.
+        let badge = line - pad / 4;
+        let around = pad / 3 + badge + pad / 2 + pad * 2 / 3;
+        let gap = pad * 2 / 3;
+        let change_w = text.width(&change_words, small) + pad * 3 / 4;
+        let natural = |which: usize, text: &mut Text| around + text.width_strong(&names[which], px) + gap + text.width(&meta(which), small) + if which == 1 { change_w } else { 0 };
+        let room = ((modes_left - pad - x - pill_h - pad) / 2).max(pad * 6);
+        let chip_w = natural(0, text).max(natural(1, text)).min(room);
+        let chip = |canvas: &mut Canvas, text: &mut Text, x: i32, which: usize, drawn: &mut Vec<(Hit, [i32; 4])>| {
+            let hovered = in_rect(mouse, [x, py, chip_w, pill_h]);
+            canvas.round_fill(x, py, chip_w, pill_h, pad / 2, if hovered { PLACEHOLDER_COLOR } else { 0x16171B }, 256);
+            canvas.round_outline(x, py, chip_w, pill_h, pad / 2, 1, if hovered { KEY_EDGE_COLOR } else { MENU_EDGE_COLOR });
+            drawn.push((Hit::File(which), [x, py, chip_w, pill_h]));
             let bx = x + pad / 3;
             canvas.round_fill(bx, py + (pill_h - badge) / 2, badge, badge, pad / 3, if which == 0 { accent() } else { SECOND_COLOR }, 256);
             let letter = if which == 0 { "A" } else { "B" };
             let lw = text.width_strong(letter, small);
             text.draw_strong(canvas, bx + (badge - lw) / 2, py + (pill_h - Text::line_height(small)) / 2, small, 0xFFFFFF, letter);
+            // What fits: the name, then its details, then the change.
+            let inner = chip_w - around;
+            let extra = if which == 1 { change_w } else { 0 };
+            let name_w = text.width_strong(&names[which], px);
+            let meta_words = meta(which);
+            let (show_meta, show_change) = match name_w + gap + text.width(&meta_words, small) + extra <= inner {
+                true => (true, which == 1),
+                false => (false, which == 1 && name_w + gap + extra <= inner),
+            };
+            let name_room = inner - if show_change { gap + extra } else { 0 };
+            let name = middle_cut(&names[which], name_room, &mut |words| text.width_strong(words, px));
             let mut tx = bx + badge + pad / 2;
-            text.draw_strong(canvas, tx, py + (pill_h - line) / 2, px, TEXT_COLOR, &names[which]);
-            tx += text.width_strong(&names[which], px) + pad * 2 / 3;
-            if wide {
-                let sy = py + (pill_h - Text::line_height(small)) / 2;
+            text.draw_strong(canvas, tx, py + (pill_h - line) / 2, px, TEXT_COLOR, &name);
+            tx += text.width_strong(&name, px) + gap;
+            let sy = py + (pill_h - Text::line_height(small)) / 2;
+            if show_meta {
                 text.draw(canvas, tx, sy, small, DIM_TEXT_COLOR, &meta_words);
                 tx += text.width(&meta_words, small) + pad * 3 / 4;
-                if which == 1 {
-                    text.draw(canvas, tx, sy, small, change_color, &change_words);
-                }
             }
-            w
+            if show_change {
+                text.draw(canvas, tx, sy, small, change_color, &change_words);
+            }
         };
-        x += chip(canvas, text, x, 0) + pad / 2;
+        chip(canvas, text, x, 0, drawn);
+        x += chip_w + pad / 2;
         let place = Button { x, y: py, width: pill_h, height: pill_h, command: Command::Compare };
         draw::round_button(canvas, text, &place, commands::icons::REPLACE, px, in_rect(mouse, [x, py, pill_h, pill_h]), false, false);
         drawn.push((Hit::Swap, [x, py, pill_h, pill_h]));
         x += pill_h + pad / 2;
-        chip(canvas, text, x, 1);
+        chip(canvas, text, x, 1, drawn);
     }
 }
 
@@ -1833,6 +1869,25 @@ fn draw_hots(compare: &Compare, canvas: &mut Canvas, text: &mut Text, px: u32, s
         let nw = text.width_strong(&n, small);
         text.draw_strong(canvas, l + (badge - nw) / 2, t, small, 0x161616, &n);
     }
+}
+
+/// A name cut in the middle to fit `width` as `measure` measures it: more
+/// of its end kept than of its start, so that the extension, and what
+/// tells two versions apart, stay.
+fn middle_cut(words: &str, width: i32, measure: &mut dyn FnMut(&str) -> i32) -> String {
+    if measure(words) <= width {
+        return words.to_string();
+    }
+    let chars: Vec<char> = words.chars().collect();
+    for keep in (1..chars.len()).rev() {
+        let tail = (keep * 3 / 5).max(1);
+        let head = keep - tail;
+        let cut: String = chars[..head].iter().chain(['…'].iter()).chain(chars[chars.len() - tail..].iter()).collect();
+        if measure(&cut) <= width {
+            return cut;
+        }
+    }
+    "…".to_string()
 }
 
 /// A word cut short with an ellipsis to fit.

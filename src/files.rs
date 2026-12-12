@@ -65,15 +65,25 @@ pub fn is_url(path: &Path) -> bool {
 }
 
 /// A file's extension; for a web address, of the last part of its path,
-/// whatever comes after it (`?w=800`, `#t=10`).
+/// whatever comes after it (`?w=800`, `#t=10`). Where that has none, the
+/// format its query names, as image hosts write it:
+/// `/media/HZGV6O?format=jpg&name=large`, `?fm=webp`.
 fn extension(path: &Path) -> Option<&str> {
     if !is_url(path) {
         return path.extension().and_then(|e| e.to_str());
     }
     let text = path.to_str()?;
-    let text = text.split(['?', '#']).next()?;
-    let (_, last) = text.rsplit_once('/')?;
-    last.rsplit_once('.').map(|(_, ext)| ext).filter(|ext| !ext.is_empty())
+    let (before, query) = text.split_once('?').map_or((text, ""), |(before, after)| (before, after));
+    let before = before.split('#').next()?;
+    let (_, last) = before.rsplit_once('/')?;
+    if let Some(ext) = last.rsplit_once('.').map(|(_, ext)| ext).filter(|ext| !ext.is_empty()) {
+        return Some(ext);
+    }
+    let query = query.split('#').next()?;
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (matches!(key, "format" | "fm" | "ext") && !value.is_empty()).then_some(value)
+    })
 }
 
 /// The bytes of a file, or of what a web address points at, fetched with
@@ -740,6 +750,11 @@ mod tests {
         assert!(is_video(&url("https://www.youtube.com/watch?v=aqz-KE-bpKQ")));
         assert!(is_video(&url("https://www.reddit.com/r/videos/comments/abc/some.title/")));
         assert!(is_video(&url("https://example.com")));
+        // An image host that names the format in its query.
+        assert!(has_ext(&url("https://pbs.twimg.com/media/HZGV6OnWMAAZAN2?format=jpg&name=large"), RASTER_EXTS));
+        assert!(!is_video(&url("https://pbs.twimg.com/media/HZGV6OnWMAAZAN2?format=jpg&name=large")));
+        assert!(has_ext(&url("https://images.example.com/abc?w=800&fm=webp"), RASTER_EXTS));
+        assert!(is_video(&url("https://www.youtube.com/watch?v=aqz-KE-bpKQ&format=x")));
     }
 
     #[test]
