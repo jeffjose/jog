@@ -49,7 +49,8 @@ pub const TOPICS: &[(&str, &str, &str)] = &[
   -n, --reverse              reverse the order
   -z, --random               shuffle the list (also --sort=random)
       --start-at FILE        start at this file
-  -f, --filelist FILE        read paths from FILE, one per line
+  -f, --filelist FILE        read paths from FILE, one per line, whatever it looks
+                             like; a .txt or .m3u needs no -f: jog trip.txt
       --videos, --video      list only the videos
       --images, --image      list only the pictures (also --pictures)
       --start HOW            what coming back to this folder from another

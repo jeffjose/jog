@@ -65,6 +65,12 @@ impl App {
         if self.track_editor.is_some() {
             return self.track_editor_key(key);
         }
+        // Alt with them moves the row itself.
+        if self.list_keys && self.modifiers == ModifiersState::ALT && self.palette.is_none() && self.menu.is_none() && self.list_search.is_none() && self.list_panel().is_some() {
+            if let Key::Named(named @ (NamedKey::ArrowUp | NamedKey::ArrowDown)) = key {
+                return self.nudge_in_list(named == NamedKey::ArrowDown, event_loop);
+            }
+        }
         // The file list clicked on last has the arrow keys: up and down go
         // through it, opening each file as they come to it.
         if self.list_keys && self.modifiers.is_empty() && self.palette.is_none() && self.menu.is_none() && self.list_search.is_none() && self.list_key(key.clone()) {
@@ -160,6 +166,9 @@ impl App {
         if let Some(Drag::Move { which, from, start }) = self.drag {
             return self.move_dialog(which, from, start, x, y);
         }
+        if matches!(self.drag, Some(Drag::Row { .. })) {
+            return self.drag_row(y);
+        }
         self.edge_cursor(x, y);
         // The button held down and then moved is a drag, not a hold; and
         // the loupe goes where the pointer does.
@@ -188,9 +197,9 @@ impl App {
         // one picked out, Delete turning red as it is.
         if self.confirm.is_some() {
             let over = self.confirm_button_at(x, y);
-            if let (Some(confirm), Some(yes)) = (&mut self.confirm, over) {
-                if confirm.yes != yes {
-                    confirm.yes = yes;
+            if let (Some(confirm), Some(over)) = (&mut self.confirm, over) {
+                if confirm.at != over {
+                    confirm.at = over;
                     self.redraw();
                 }
             }
@@ -323,7 +332,7 @@ impl App {
         match &mut self.drag {
             Some(Drag::Pan) => self.pan(dx, dy),
             // Only in the grid, which is dealt with above.
-            Some(Drag::Pages | Drag::Resize(_) | Drag::Move { .. }) => {}
+            Some(Drag::Pages | Drag::Resize(_) | Drag::Move { .. } | Drag::Row { .. }) => {}
             Some(Drag::Zoom { start_x, start_scale, anchor, moved }) => {
                 *moved = true;
                 let (scale, anchor) = (*start_scale * ((x - *start_x) / 300.0).exp(), *anchor);
@@ -429,6 +438,20 @@ impl App {
                 return self.prompt_key(Key::Named(NamedKey::Enter), event_loop);
             }
         }
+        if button == MouseButton::Left && pressed {
+            match self.prompt.as_ref().map(|prompt| prompt.kind) {
+                Some(PromptKind::ChangeFolder) => return self.folder_press(),
+                Some(PromptKind::SaveList { .. }) => {
+                    let (x, y) = (self.mouse.0 as i32, self.mouse.1 as i32);
+                    if let Some(at) = self.recent_rows.iter().position(|[left, top, width, height]| (*left..left + width).contains(&x) && (*top..top + height).contains(&y)) {
+                        self.recent_pick = Some(at);
+                        self.redraw();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         // Edit has the whole window; while its copy is being named, the
         // box has the keys and the mouse waits.
         if self.editor.is_some() {
@@ -456,6 +479,9 @@ impl App {
         if button == MouseButton::Left {
             if !pressed && matches!(self.drag, Some(Drag::Resize(_))) {
                 return self.let_go_of_edge();
+            }
+            if !pressed && matches!(self.drag, Some(Drag::Row { .. })) {
+                return self.drop_row(event_loop);
             }
             if !pressed && matches!(self.drag, Some(Drag::Move { .. })) {
                 self.drag = None;
@@ -499,14 +525,8 @@ impl App {
         if self.confirm.is_some() {
             // A click on one of its buttons presses it; elsewhere, nothing.
             if button == MouseButton::Left && pressed {
-                match self.confirm_button_at(x, y) {
-                    Some(true) => {
-                        if let Some(confirm) = self.confirm.take() {
-                            self.delete(&confirm.ids, event_loop);
-                        }
-                    }
-                    Some(false) => self.confirm = None,
-                    None => {}
+                if let Some(button) = self.confirm_button_at(x, y) {
+                    self.answer(button, event_loop);
                 }
                 self.redraw();
             }
@@ -953,6 +973,13 @@ impl App {
         } else if let Some(command) = self.list_buttons().iter().find(|button| inside(button)).map(|button| button.command) {
             // One of the buttons at the head of the file list.
             self.execute(command, event_loop);
+        } else if let Some(pos) = self.list_grip_at(x, y).filter(|_| self.modifiers.is_empty()) {
+            // Its number is what a row is moved by; a click on it alone
+            // goes to the file, when it is let go of.
+            self.drag = Some(Drag::Row { id: self.list[pos], over: pos, from_y: y, moved: false });
+            self.redraw();
+        } else if let Some(pos) = self.list_cross_at(x, y) {
+            self.remove_from_list(vec![self.list[pos]], event_loop);
         } else if let Some(pos) = self.list_more_at(x, y) {
             // The chevron on the row under the pointer: its menu, as a
             // right click on it brings up.

@@ -28,8 +28,39 @@ jog -r PHOTOS/         # and its subfolders
 jog clip.mp4           # videos play through libmpv
 jog https://…          # a picture, a video, or a page with one (yt-dlp)
 jog skyfall:.          # this folder, on skyfall, over ssh
+jog trip.txt           # a playlist: a path or an address on each line
 jog --thumb 446x251 clip.mp4 > t.png   # a thumbnail as a PNG, no window (jot uses it)
 ```
+
+## Playlists
+
+A playlist is a text file with one thing to show on each line, in any mix:
+
+```
+# a comment
+/home/you/photos/pier.jpg
+~/photos/fern.jpg
+# from where the playlist is
+harbor/gull.jpg
+https://a.com/foo.png
+# over ssh
+skyfall:/srv/clip.mp4
+# the files in that folder
+/home/you/scans/
+```
+
+`jog trip.txt` opens one (`.txt`, `.m3u`, `.m3u8`, or any text file that
+starts with a path), `find … | jog -` reads one from a pipe, and `-f FILE`
+reads a file as one whatever it looks like.
+
+The file list (`p`) is where one is edited. `Del` or the cross takes a row
+out, its number drags it, `Alt+Up` and `Alt+Down` move it, and `u` undoes
+any of that; the files themselves are never touched. `Ctrl+S` saves, `L`
+saves as, with full or relative paths, and with files marked saves those
+alone. The name at the top of the list opens the rest: opening another,
+adding files, and Change folder, for when the files have moved. Files that
+are not there stay listed, as missing. Quitting with changes unsaved asks;
+a folder that was only rearranged does not.
 
 ## Over ssh
 

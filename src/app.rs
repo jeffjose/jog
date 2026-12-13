@@ -56,6 +56,8 @@ use section::{Edge, EntryFrames, Section, StripTab};
 mod back;
 mod hitch;
 mod filework;
+mod playlist;
+use playlist::{FolderMoves, ListEdit, Playing, Writing};
 mod panels;
 mod resize;
 mod popout;
@@ -335,6 +337,15 @@ pub enum Event {
     EditSaved(editor::Saved),
     /// Files moved, copied or trashed on another thread.
     FilesDone(filework::FilesDone),
+    /// A playlist written, or not: which writing it was.
+    ListSaved(u64),
+    /// A playlist or folder to open, listed; and files to add to the list.
+    ListOpened(Result<playlist::Opened, String>),
+    ListAdded(Vec<PathBuf>),
+    /// The files of the playlist that are not there.
+    ListMissing(Vec<(usize, PathBuf)>),
+    /// How many of a folder's files are in the one typed for it.
+    FolderFound(u64, usize, usize),
     /// A video's packets, read for Inspect's Timeline.
     Packets(usize, Result<devtools::Packets, String>),
     /// What the Timeline tab looked deeper for: frames near where the video
@@ -375,6 +386,8 @@ enum Undo {
     Created(Vec<PathBuf>),
     Moved(Vec<Moved>),
     Renamed { id: usize, from: PathBuf, to: PathBuf },
+    /// The list changed, no file with it: what puts it back.
+    List(ListEdit),
     /// A file saved over from Edit, and where its original was kept.
     Replaced { id: usize, path: PathBuf, backup: PathBuf },
 }
@@ -385,6 +398,7 @@ enum Redo {
     /// Files moved, moved back: to be moved again.
     Moved(Vec<Moved>),
     Renamed { id: usize, from: PathBuf, to: PathBuf },
+    List(ListEdit),
 }
 
 /// What a toast offers to be clicked: to undo what it tells of, or to go
@@ -693,6 +707,7 @@ enum VideoAction {
 }
 
 /// A clickable button and the command it runs.
+#[derive(Clone)]
 struct Button {
     x: i32,
     y: i32,
@@ -701,15 +716,33 @@ struct Button {
     command: Command,
 }
 
-/// The delete confirmation: the question, the highlighted answer (No to
-/// begin with) and the files it is about.
+/// A question with buttons to answer it: what is asked, a word on it, and
+/// which button is lit.
 struct Confirm {
     question: String,
-    yes: bool,
-    ids: Vec<usize>,
-    /// Where its Cancel and its Delete button were last drawn: left, top,
-    /// width and height.
-    drawn: [[i32; 4]; 2],
+    note: String,
+    kind: ConfirmKind,
+    at: usize,
+    /// Where its buttons were last drawn: left, top, width and height.
+    drawn: Vec<[i32; 4]>,
+}
+
+#[derive(PartialEq)]
+enum ConfirmKind {
+    /// Deleting these files for good.
+    Delete(Vec<usize>),
+    /// Quitting with a playlist not saved.
+    Leave,
+}
+
+impl ConfirmKind {
+    /// Its buttons: the one that does nothing first.
+    fn buttons(&self) -> &'static [&'static str] {
+        match self {
+            ConfirmKind::Delete(_) => &["Cancel", "Delete"],
+            ConfirmKind::Leave => &["Stay", "Discard", "Save"],
+        }
+    }
 }
 
 /// A line of text being typed, and where in it the cursor is.
@@ -983,6 +1016,7 @@ struct Kept {
     sort: Option<Sort>,
     reversed: bool,
     shuffled: bool,
+    playing: Playing,
 }
 
 /// The overview of workspaces: which card is picked out, and how far its
@@ -1024,9 +1058,28 @@ enum PromptKind {
     TrackFile,
     /// The name to save what Edit drew as, beside the picture.
     EditCopy,
+    /// Where to save the list, or the marked files of it, as a playlist.
+    SaveList { marked: bool },
+    /// A playlist or folder to open; files to add to the list.
+    OpenList,
+    AddFiles,
+    /// Folders whose files are now elsewhere: a box of its own.
+    ChangeFolder,
 }
 
 pub struct App {
+    /// The playlist open, as its file has it; the files of it not there;
+    /// one being written; and the folders being changed.
+    playing: Playing,
+    missing: HashSet<usize>,
+    writing: Option<Writing>,
+    folder_moves: Option<FolderMoves>,
+    /// The name a playlist was about to replace, asked about once.
+    replace_asked: Option<String>,
+    /// What of the file list is measured as it is drawn: its heading and
+    /// the buttons under it, and how far the numbers go.
+    list_extra: RefCell<Vec<Button>>,
+    list_numbers: Cell<i32>,
     /// The folder jog was started in, which its sessions are kept by.
     cwd: PathBuf,
     options: Options,
@@ -1633,6 +1686,9 @@ enum Drag {
     /// Moving a dialog by its heading: which, where the pointer took hold
     /// and how far it had been moved then.
     Move { which: &'static str, from: (f64, f64), start: (i32, i32) },
+    /// A row of the file list by its number: the file, the row it is over,
+    /// and where it was taken hold of.
+    Row { id: usize, over: usize, from_y: f64, moved: bool },
 }
 
 struct Menu {
@@ -1896,10 +1952,11 @@ impl App {
             })
             .collect();
         let space = options.workspace.unwrap_or_else(|| {
-            let paths = if options.paths.is_empty() { vec![PathBuf::from(".")] } else { options.paths.clone() };
+            let paths = if options.paths.is_empty() && options.listing.filelist.is_none() { vec![PathBuf::from(".")] } else { options.paths.clone() };
             // Named after the folder, when it is one folder.
             let folder = match paths.as_slice() {
                 [only] if only.is_dir() => only.canonicalize().ok().and_then(|full| Some(full.file_name()?.to_string_lossy().into_owned())),
+                [] => options.listing.filelist.as_ref().and_then(|file| Some(file.file_stem()?.to_string_lossy().into_owned())),
                 _ => None,
             };
             spaces.push(Space {
@@ -1942,6 +1999,13 @@ impl App {
         }
         App {
             cwd,
+            playing: Playing::default(),
+            missing: HashSet::new(),
+            writing: None,
+            folder_moves: None,
+            replace_asked: None,
+            list_extra: RefCell::new(Vec::new()),
+            list_numbers: Cell::new(0),
             marks: HashSet::new(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -2304,6 +2368,7 @@ impl App {
         self.print_marked();
         self.hitches.summary();
         filework::finish();
+        self.finish_writing();
         // Where a popped-out panel's window was left.
         if !self.popouts.is_empty() {
             self.save_panels_now();
@@ -3133,7 +3198,17 @@ impl App {
             }
             Search | Palette => self.open_palette(),
             CommandPalette => self.open_palette_with(">"),
-            Remove => self.remove_current(event_loop),
+            Remove => self.remove_from_list(self.targets(), event_loop),
+            SavePlaylist => self.save_playlist(),
+            SaveFilelist => self.ask_save(),
+            OpenPlaylist => self.ask_list_path(false),
+            AddFiles => self.ask_list_path(true),
+            ChangeFolder => self.ask_change_folder(),
+            RemoveMissing => self.remove_missing(event_loop),
+            BackToSaved => self.back_to_saved(event_loop),
+            MarksToTop => self.marks_to_top(event_loop),
+            MoveUp | MoveDown => self.nudge_in_list(command == MoveDown, event_loop),
+            PlaylistMenu => self.open_playlist_menu(),
             Trash => self.trash(event_loop),
             // Of a video it is the frame on view that is saved; of a picture,
             // a copy of it.
@@ -3146,19 +3221,6 @@ impl App {
                 self.toast(format!("Saved {copy}"));
                 let item = Moved { id: self.id(), pos: self.pos, from: self.path().to_path_buf(), to: PathBuf::from(copy) };
                 self.file_work(filework::Work::Save, vec![item]);
-            }
-            SaveFilelist => {
-                let name = format!("jog_{}_filelist", std::process::id());
-                // The marked files if there are any, otherwise the whole list.
-                let ids = if self.marks.is_empty() { self.list.clone() } else { self.targets() };
-                let lines: String = ids.iter().map(|&id| format!("{}\n", self.files[id].display())).collect();
-                if self.dry(|_| vec![format!("write the list of {} files to {name}", ids.len())], "would save the file list") {
-                    return;
-                }
-                match std::fs::write(&name, lines) {
-                    Ok(()) => self.toast(format!("Saved {name}")),
-                    Err(error) => self.toast(format!("Not saved · {error}")),
-                }
             }
             Action(slot) => self.run_action(slot),
             Mark => self.toggle_mark(),
@@ -3350,7 +3412,7 @@ impl App {
                 None => self.toast("No command yet  ·  ! to type one"),
             },
             ShowAllHere => self.clear_filter(true),
-            Quit => self.leave(event_loop),
+            Quit => self.ask_leave(event_loop),
         }
         self.redraw();
     }
@@ -4021,6 +4083,8 @@ struct ListPanel {
     /// of Inspect, whose Files tab it is drawn in, `embedded`.
     head: i32,
     embedded: bool,
+    /// Where the rows end: above the bar there is while files are marked.
+    rows_end: i32,
 }
 
 impl ListPanel {
@@ -4080,6 +4144,11 @@ fn short_error(path: &Path, error: &str) -> String {
 /// folders there that start so agree, and a `/` after it when only one
 /// does. A relative path is taken from `base`. None when no folder fits.
 fn complete_folder(base: &Path, typed: &str) -> Option<String> {
+    complete_path(base, typed, false)
+}
+
+/// As `complete_folder`, and with `files` a file's name as well.
+fn complete_path(base: &Path, typed: &str, files: bool) -> Option<String> {
     let (lead, start) = typed.rsplit_once('/').map_or(("", typed), |(lead, start)| (lead, start));
     let lead = if typed.contains('/') { format!("{lead}/") } else { String::new() };
     let dir = match lead.as_str() {
@@ -4091,14 +4160,16 @@ fn complete_folder(base: &Path, typed: &str) -> Option<String> {
     let mut names: Vec<String> = std::fs::read_dir(&dir)
         .ok()?
         .flatten()
-        .filter(|entry| entry.path().is_dir())
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name.starts_with(start) && (start.starts_with('.') || !name.starts_with('.')))
+        .map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path()))
+        .filter(|(name, _)| name.starts_with(start) && (start.starts_with('.') || !name.starts_with('.')))
+        .filter(|(_, path)| files || path.is_dir())
+        .map(|(name, _)| name)
         .collect();
     names.sort();
     let first = names.first()?;
     if names.len() == 1 {
-        return Some(format!("{lead}{first}/"));
+        let end = if dir.join(first).is_dir() { "/" } else { "" };
+        return Some(format!("{lead}{first}{end}"));
     }
     // As far as they all agree.
     let mut common = first.clone();
@@ -4406,6 +4477,7 @@ impl ApplicationHandler<Event> for App {
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.hitches.summary();
         filework::finish();
+        self.finish_writing();
         self.finish_frames();
         // Nor a frame being drawn ahead of the next video.
         self.players().for_each(Player::settle);
@@ -4485,6 +4557,11 @@ impl App {
             Event::EditRedact(id, found) => self.edit_redact(id, found),
             Event::EditEdges(id, down, across) => self.edit_edges(id, down, across),
             Event::FilesDone(done) => self.files_done(done, event_loop),
+            Event::ListSaved(ticket) => self.list_saved(ticket),
+            Event::ListOpened(opened) => self.list_opened(opened),
+            Event::ListAdded(found) => self.list_added(found, event_loop),
+            Event::ListMissing(gone) => self.list_missing(gone),
+            Event::FolderFound(ticket, at, found) => self.folder_found(ticket, at, found),
             Event::Packets(id, packets) => self.packets_read(id, packets),
             Event::TimelineFrames(id, frames) => self.timeline_frames(id, frames),
             Event::TimelineCuts(id, cuts) => self.timeline_cuts(id, cuts),
@@ -4531,7 +4608,7 @@ impl App {
                 let list = self.ids_for(found);
                 if which != self.space && self.spaces[which].kept.is_none() && !list.is_empty() {
                     let sort = self.spaces[which].sort;
-                    self.spaces[which].kept = Some(Kept { list, pos: 0, cursor: 0, filter: None, filter_from: Vec::new(), sort, reversed: false, shuffled: false });
+                    self.spaces[which].kept = Some(Kept { list, pos: 0, cursor: 0, filter: None, filter_from: Vec::new(), sort, reversed: false, shuffled: false, playing: Playing::default() });
                 }
                 self.request();
                 self.redraw();
@@ -4599,7 +4676,7 @@ impl App {
 
     fn handle_window_event(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => self.leave(event_loop),
+            WindowEvent::CloseRequested => self.ask_leave(event_loop),
             WindowEvent::RedrawRequested => {
                 let _drawing = crate::mpv::drawing();
                 self.draw();

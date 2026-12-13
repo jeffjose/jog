@@ -789,6 +789,7 @@ impl App {
         }
         let toast: Vec<String> = self.toast.iter().map(|(message, _)| message.clone()).collect();
         let error: Vec<String> = match (&self.error, &self.shown) {
+            (Some(_), None) if viewing && self.missing.contains(&self.id()) => vec![self.name(), format!("Not in {}", self.path().parent().map(short_dir).unwrap_or_default())],
             (Some(reason), None) if viewing => vec![format!("Not shown · {}", self.name()), reason.clone()],
             _ => Vec::new(),
         };
@@ -1029,7 +1030,9 @@ impl App {
             self.draw_inspector(canvas, &mut text, px);
         }
         // Over the panels, which a box can be opened from.
-        if let Some(prompt) = &self.prompt {
+        if self.prompt.as_ref().is_some_and(|prompt| prompt.kind == PromptKind::ChangeFolder) {
+            self.draw_folder_moves(canvas, &mut text, px);
+        } else if let Some(prompt) = &self.prompt {
             let count = self.targets().len();
             let files = if count == 1 { self.name_of(prompt.id) } else { format!("{count} files") };
             let (icon, title, hint) = match prompt.kind {
@@ -1038,6 +1041,12 @@ impl App {
                 PromptKind::SectionName { start, end } => (commands::icons::PENCIL, format!("Name {} – {}", clock(start), clock(end)), "Enter to save  ·  empty clears it"),
                 PromptKind::FitSize => (commands::icons::REPLACE, "Fit under".to_string(), "500 KB, 1.2 MB  ·  Enter to fit"),
                 PromptKind::EditCopy => (commands::icons::COPY, "Save as copy".to_string(), "Enter to save  ·  beside the original"),
+                PromptKind::SaveList { marked } => {
+                    let count = if marked { self.marks.len() } else { self.total() };
+                    (commands::icons::SAVE, format!("Save {count} {}", if marked { "marked as" } else { "files as" }), "Enter to save  ·  Tab completes")
+                }
+                PromptKind::OpenList => (commands::icons::LIST, "Open playlist".to_string(), "a playlist, or a folder  ·  Tab completes"),
+                PromptKind::AddFiles | PromptKind::ChangeFolder => (commands::icons::PLUS, "Add to the list".to_string(), "a file, folder, address or playlist  ·  Tab completes"),
                 PromptKind::TrackLanguage(_) => (commands::icons::PENCIL, "Language".to_string(), "eng, kor, fre…  ·  Enter to set"),
                 PromptKind::TrackTitle(_) => (commands::icons::PENCIL, "Title".to_string(), "Enter to set  ·  empty clears it"),
                 PromptKind::TrackFile => (commands::icons::FOLDER_PLUS, "Add a subtitle or audio file".to_string(), "a path, then +0.5 to move it later  ·  Tab completes"),
@@ -1047,8 +1056,10 @@ impl App {
             // What Enter would do, as it is typed.
             let hint = self.prompt_hint(prompt).unwrap_or_else(|| hint.to_string());
             let sending = matches!(prompt.kind, PromptKind::SendTo { .. });
-            let choices: &[String] = if sending { &self.recent_folders } else { &[] };
-            self.recent_rows = draw_prompt(canvas, &mut text, icon, &title, &prompt.field, &hint, px, choices, self.recent_pick);
+            let saving = matches!(prompt.kind, PromptKind::SaveList { .. }).then(|| self.path_choices(&prompt.field.string()));
+            let choices: &[String] = if sending { &self.recent_folders } else { saving.as_deref().unwrap_or_default() };
+            let label = if sending { ("Recent", commands::icons::FOLDER_INPUT) } else { ("Paths", "") };
+            self.recent_rows = draw_prompt(canvas, &mut text, icon, &title, &prompt.field, &hint, px, label, choices, self.recent_pick);
         }
         if let Some(layout) = self.palette_layout() {
             for id in self.palette_shown() {
@@ -1879,10 +1890,11 @@ impl App {
             let px = ui_px(self.window_size().1);
             let row_height = Text::line_height(px) + px as i32 / 2;
             let top = head + Text::line_height(px) * 2 + px as i32 * 3;
-            let rows = (((bottom - top) / row_height).max(1) as usize).min(self.list.len());
+            let rows_end = bottom - self.list_foot(px);
+            let rows = (((rows_end - top) / row_height).max(1) as usize).min(self.list.len());
             let scrolled = self.list_scroll.filter(|(pos, len, _)| (*pos, *len) == (self.pos, self.list.len()));
             let first = scrolled.map_or(self.pos.saturating_sub(rows / 2), |(_, _, first)| first).min(self.list.len() - rows);
-            return Some(ListPanel { left, width, bottom, top, row_height, first, rows, px, head, embedded: true });
+            return Some(ListPanel { left, width, bottom, top, row_height, first, rows, px, head, embedded: true, rows_end });
         }
         if !self.show_list || self.grid.is_some() {
             return None;
@@ -1900,12 +1912,19 @@ impl App {
         let row_height = Text::line_height(px) + px as i32 / 2;
         // Above the rows: a heading, and under it the buttons for the order.
         let top = Text::line_height(px) * 2 + px as i32 * 3;
-        let rows = (((bottom - top) / row_height).max(1) as usize).min(self.list.len());
+        let rows_end = bottom - self.list_foot(px);
+        let rows = (((rows_end - top) / row_height).max(1) as usize).min(self.list.len());
         let scrolled = self.list_scroll.filter(|(pos, len, _)| (*pos, *len) == (self.pos, self.list.len()));
         let first = scrolled.map_or(self.pos.saturating_sub(rows / 2), |(_, _, first)| first).min(self.list.len() - rows);
         let panel_width = if out { width as i32 } else { panel_width(width as i32, px, self.list_units) };
         let left = if self.list_right { width as i32 - panel_width } else { 0 };
-        Some(ListPanel { left, width: panel_width, bottom, top, row_height, first, rows, px, head: 0, embedded: false })
+        Some(ListPanel { left, width: panel_width, bottom, top, row_height, first, rows, px, head: 0, embedded: false, rows_end })
+    }
+
+    /// How tall the bar at the foot of the file list is: there while files
+    /// are marked.
+    fn list_foot(&self, px: u32) -> i32 {
+        if self.marks.is_empty() { 0 } else { Text::line_height(px) + px as i32 * 3 / 2 }
     }
 
     /// Asks for the length of a video, once; `Event::Duration` brings it.
@@ -2084,6 +2103,7 @@ impl App {
                 }
             }
         }
+        buttons.extend(self.list_extra.borrow().iter().cloned());
         buttons
     }
 
@@ -2140,6 +2160,7 @@ impl App {
         // a cross at its right to close the list. Under it a row of
         // buttons for the order: the one in force filled in, like the
         // buttons under the grid in look, and lighting up under the pointer.
+        self.list_extra.borrow_mut().clear();
         let buttons = self.list_buttons();
         let small = (px * 5 / 6).max(11);
         match self.list_field() {
@@ -2175,9 +2196,7 @@ impl App {
                 }
             }
             None => {
-                let heading = format!("{} files", self.list.len());
-                let heading = clipped(text, &heading, panel.width - px as i32 * 10, px);
-                text.draw_strong(canvas, pad * 2, panel.head + px as i32 * 3 / 4, px, TEXT_COLOR, &heading);
+                self.draw_playlist_name(canvas, text, panel, mouse);
             }
         }
         canvas.fill(pad, panel.top - pad / 2, panel.width - 2 * pad, 1, MENU_EDGE_COLOR);
@@ -2223,7 +2242,14 @@ impl App {
         }
 
 
+        self.draw_marks_bar(canvas, text, panel, mouse);
         let numbers = text.width(&self.list.len().to_string(), px);
+        self.list_numbers.set(pad * 2 + numbers + pad / 2);
+        // A row held: what it is, the place it had and the one it is over.
+        let held = match &self.drag {
+            Some(Drag::Row { id, over, moved: true, .. }) => Some((*id, self.list.iter().position(|other| other == id).unwrap_or(0), *over)),
+            _ => None,
+        };
         let star_room = px as i32 * 2;
         for row in 0..panel.rows {
             let pos = panel.first + row;
@@ -2294,6 +2320,16 @@ impl App {
                 }
             }
             let star_room = star_room + more_room;
+            // And before that a cross, which takes it out of the list.
+            let cross_room = if hovered { px as i32 * 2 } else { 0 };
+            if hovered {
+                let over = self.list_cross_at(self.mouse.0, self.mouse.1) == Some(pos);
+                let cross = commands::icons::X;
+                let left = panel.width - star_room - cross_room + (cross_room - pad - text.width(cross, px)) / 2;
+                text.draw(canvas, left, line, px, if over { main } else { dim }, cross);
+            }
+            let star_room = star_room + cross_room;
+            let missing = self.missing.contains(&id);
             // The video playing shows how far along it is: the time gone
             // by with its length, and a thin bar along the foot of its row.
             let along = self.video_time().filter(|_| current && self.video.as_ref().is_some_and(|video| video.id == id));
@@ -2307,11 +2343,12 @@ impl App {
             // A video's length sits before it, once it is known.
             let length = self.durations.get(&id).copied().flatten().map(clock).unwrap_or_default();
             let length = match along {
+                None if missing => "missing".to_string(),
                 Some((position, total)) => format!("{} / {}", clock(position), clock(total)),
                 None => length,
             };
             let length_width = if length.is_empty() { 0 } else { text.width(&length, px) + pad };
-            text.draw(canvas, panel.width - star_room - length_width, line, px, dim, &length);
+            text.draw(canvas, panel.width - star_room - length_width, line, px, if missing && !current { MARK_COLOR } else { dim }, &length);
             // Before that, what a triage has decided about it: a tick for
             // kept, a cross for rejected.
             let verdict = self.verdict(id);
@@ -2331,13 +2368,120 @@ impl App {
             // wide enough for the largest, and then its name.
             let number = (pos + 1).to_string();
             let number_left = pad * 2 + numbers - text.width(&number, px);
-            text.draw(canvas, number_left, line, px, dim, &number);
+            // Under the pointer, the lines it is taken hold of by.
+            match hovered || held.is_some_and(|(held, ..)| held == id) {
+                true => {
+                    let grip = commands::icons::REORDER;
+                    let left = pad * 2 + numbers - text.width(grip, px);
+                    text.draw(canvas, left, line, px, dim, grip);
+                }
+                false => text.draw(canvas, number_left, line, px, dim, &number),
+            }
             let name_left = pad * 2 + numbers + pad;
             let name = clipped(text, &self.name_of(id), panel.width - star_room - length_width - name_left - pad, px);
             match current {
                 true => text.draw_strong(canvas, name_left, line, px, main, &name),
-                false => text.draw(canvas, name_left, line, px, main, &name),
+                false => text.draw(canvas, name_left, line, px, if missing { dim } else { main }, &name),
             }
+            // Where a row held would go: a line on the side it comes to.
+            if let Some((_, from, over)) = held.filter(|(_, from, over)| *over == pos && from != over) {
+                let edge = if over > from { top + panel.row_height - 1 } else { top - 1 };
+                canvas.fill(pad * 3 / 4, edge, panel.width - pad * 3 / 2, 2, accent_soft());
+            }
+        }
+    }
+
+    /// The heading of the file list: what the playlist is called, which
+    /// opens its menu, how many files it has and how many are not there,
+    /// and Save once it has been changed.
+    fn draw_playlist_name(&self, canvas: &mut Canvas, text: &mut Text, panel: &ListPanel, mouse: (i32, i32)) {
+        let px = panel.px;
+        let pad = px as i32 / 2;
+        let small = (px * 5 / 6).max(11);
+        let height = Text::line_height(px);
+        let (mut x, y) = (pad * 2, panel.head + px as i32 * 3 / 4);
+        let rounds = self.list_buttons().iter().filter(|button| button.y == panel.head + px as i32 / 2).map(|button| button.x).min().unwrap_or(panel.width);
+        let changed = self.list_changed();
+        let save = if self.playing.file.is_some() { "Save" } else { "Save…" };
+        let save_width = if changed { text.width(save, small) + 2 * pad } else { 0 };
+        let mut right = rounds - pad - save_width;
+        if changed {
+            let place = Button { x: right, y: panel.head + px as i32 / 2, width: save_width, height: px as i32 * 3 / 2, command: Command::SavePlaylist };
+            let over = (place.x..place.x + place.width).contains(&mouse.0) && (place.y..place.y + place.height).contains(&mouse.1);
+            canvas.round_fill(place.x, place.y, place.width, place.height, place.height / 2, accent(), if over { 256 } else { 220 });
+            text.draw(canvas, place.x + pad, place.y + (place.height - Text::line_height(small)) / 2, small, on_accent(), save);
+            self.list_extra.borrow_mut().push(place);
+            right -= pad;
+        }
+        let name = match self.playlist_name() {
+            Some(name) => Some(name),
+            None if changed => Some("Unsaved".to_string()),
+            None => None,
+        };
+        let count = self.list.len();
+        let missing = self.missing_count();
+        let (name, count) = match name {
+            Some(name) => (name, count.to_string()),
+            None => (format!("{count} files"), String::new()),
+        };
+        let missing = if missing > 0 { format!("{missing} missing") } else { String::new() };
+        let after = |text: &mut Text, words: &str| if words.is_empty() { 0 } else { text.width(words, px) + pad };
+        // The name gives way to what is beside it, but not past reading.
+        let (count_width, mut missing_width) = (after(text, &count), after(text, &missing));
+        let chevron = pad + (px as i32 / 4).max(3) * 2;
+        if right - x - count_width - missing_width - chevron < px as i32 * 4 {
+            missing_width = 0;
+        }
+        let name = clipped(text, &name, right - x - count_width - missing_width - chevron, px);
+        let name_width = text.width(&name, px);
+        let place = Button { x: x - pad / 2, y: y - pad / 2, width: name_width + chevron + pad, height: height + pad, command: Command::PlaylistMenu };
+        if (place.x..place.x + place.width).contains(&mouse.0) && (place.y..place.y + place.height).contains(&mouse.1) {
+            canvas.round_fill(place.x, place.y, place.width, place.height, pad / 2, TEXT_COLOR, 34);
+        }
+        self.list_extra.borrow_mut().push(place);
+        text.draw_strong(canvas, x, y, px, TEXT_COLOR, &name);
+        x += name_width + pad;
+        let half = (px as i32 / 4).max(3);
+        for row in 0..half {
+            canvas.fill(x + row, y + height / 2 - half / 2 + row, (half - row) * 2, 1, DIM_TEXT_COLOR);
+        }
+        x += half * 2 + pad;
+        text.draw(canvas, x, y, px, DIM_TEXT_COLOR, &count);
+        x += count_width;
+        if missing_width > 0 {
+            text.draw(canvas, x, y, px, MARK_COLOR, &missing);
+        }
+    }
+
+    /// The bar at the foot of the file list while files are marked: how
+    /// many, and what can be done with them as rows of it.
+    fn draw_marks_bar(&self, canvas: &mut Canvas, text: &mut Text, panel: &ListPanel, mouse: (i32, i32)) {
+        if self.marks.is_empty() {
+            return;
+        }
+        let px = panel.px;
+        let pad = px as i32 / 2;
+        let small = (px * 5 / 6).max(11);
+        let top = panel.rows_end;
+        canvas.fill(pad, top, panel.width - 2 * pad, 1, MENU_EDGE_COLOR);
+        let height = px as i32 * 7 / 4;
+        let y = top + (panel.bottom - top - height) / 2 + 1;
+        let said = format!("{} marked", self.marks.len());
+        text.draw_strong(canvas, pad * 2, y + (height - Text::line_height(px)) / 2, px, MARK_COLOR, &said);
+        let left = pad * 3 + text.width(&said, px);
+        let mut right = panel.width - pad;
+        for (word, command) in [("Save as…", Command::SaveFilelist), ("Remove", Command::Remove), ("To top", Command::MarksToTop)] {
+            let width = text.width(word, small) + px as i32 * 3 / 2;
+            if right - width < left {
+                break;
+            }
+            let button = Button { x: right - width, y, width, height, command };
+            let over = (button.x..button.x + width).contains(&mouse.0) && (y..y + height).contains(&mouse.1);
+            canvas.round_fill(button.x, y, width, height, height / 2, if over { accent() } else { PLACEHOLDER_COLOR }, 256);
+            canvas.round_outline(button.x, y, width, height, height / 2, 1, if over { accent() } else { KEY_EDGE_COLOR });
+            text.draw(canvas, button.x + px as i32 * 3 / 4, y + (height - Text::line_height(small)) / 2, small, if over { on_accent() } else { TEXT_COLOR }, word);
+            right = button.x - pad / 2;
+            self.list_extra.borrow_mut().push(button);
         }
     }
 
@@ -2701,53 +2845,54 @@ pub(super) fn text_block(canvas: &mut Canvas, text: &mut Text, lines: &[String],
     }
 }
 
-/// Draws the delete confirmation in the middle of the window: a warning
-/// sign and the question, above a Cancel and a Delete button. The one that
-/// Enter would press is filled in, Delete in red.
-pub(super) fn draw_confirm(canvas: &mut Canvas, text: &mut Text, confirm: &Confirm, px: u32) -> [[i32; 4]; 2] {
-    let mut drawn = [[0; 4]; 2];
+/// Draws a question in the middle of the window, with its buttons, and
+/// gives back where they are. Deleting has a warning beside it, and its
+/// button says in red what it does.
+pub(super) fn draw_confirm(canvas: &mut Canvas, text: &mut Text, confirm: &Confirm, px: u32) -> Vec<[i32; 4]> {
     let pad = px as i32;
     let line_height = Text::line_height(px);
-    let (sign, sign_px) = (commands::icons::TRIANGLE_ALERT, px * 3 / 2);
+    let deleting = matches!(confirm.kind, ConfirmKind::Delete(_));
+    let (sign, color) = if deleting { (commands::icons::TRIANGLE_ALERT, DANGER_COLOR) } else { (commands::icons::SAVE, DIM_TEXT_COLOR) };
+    let sign_px = px * 3 / 2;
     let sign_width = text.width(sign, sign_px) + pad;
-    let note = "This cannot be undone.";
+    let labels = confirm.kind.buttons();
     let button_width = px as i32 * 7;
     let button_height = line_height + pad;
-    let buttons_width = 2 * button_width + pad;
-    let words = text.width(&confirm.question, px).max(text.width(note, px));
+    let buttons_width = labels.len() as i32 * (button_width + pad) - pad;
+    let words = text.width(&confirm.question, px).max(text.width(&confirm.note, px));
     let width = ((sign_width + words).max(buttons_width) + 3 * pad).min(canvas.width);
     let height = 2 * line_height + button_height + 4 * pad;
     let (left, top) = ((canvas.width - width) / 2, (canvas.height - height) / 2);
 
     panel(canvas, left, top, width, height, pad);
     let words_left = left + 3 * pad / 2 + sign_width;
-    text.draw(canvas, left + 3 * pad / 2, top + 3 * pad / 2, sign_px, DANGER_COLOR, sign);
+    text.draw(canvas, left + 3 * pad / 2, top + 3 * pad / 2, sign_px, color, sign);
     text.draw_strong(canvas, words_left, top + 3 * pad / 2, px, TEXT_COLOR, &confirm.question);
-    text.draw(canvas, words_left, top + 3 * pad / 2 + line_height, px, DIM_TEXT_COLOR, note);
+    text.draw(canvas, words_left, top + 3 * pad / 2 + line_height, px, DIM_TEXT_COLOR, &confirm.note);
 
     // The buttons sit at the right, as the last thing read.
     let buttons_top = top + height - 3 * pad / 2 - button_height;
     let buttons_left = left + width - 3 * pad / 2 - buttons_width;
-    let buttons = [("Cancel", !confirm.yes, accent()), ("Delete", confirm.yes, DANGER_COLOR)];
-    for (index, (label, selected, color)) in buttons.into_iter().enumerate() {
+    let mut drawn = Vec::new();
+    for (index, label) in labels.iter().enumerate() {
+        let (selected, danger) = (confirm.at == index, deleting && index == 1);
         let button_left = buttons_left + index as i32 * (button_width + pad);
         let round = pad / 2;
         if selected {
-            canvas.round_fill(button_left, buttons_top, button_width, button_height, round, color, 256);
+            canvas.round_fill(button_left, buttons_top, button_width, button_height, round, if danger { DANGER_COLOR } else { accent() }, 256);
         } else {
             canvas.round_fill(button_left, buttons_top, button_width, button_height, round, PLACEHOLDER_COLOR, 256);
             canvas.round_outline(button_left, buttons_top, button_width, button_height, round, 1, MENU_EDGE_COLOR);
         }
         let label_left = button_left + (button_width - text.width(label, px)) / 2;
-        // Delete says what it does in red, even when it is not the one
-        // Enter would press.
-        let color = match (selected, index) {
-            (true, 0) => on_accent(),
-            (false, 1) => DANGER_COLOR,
+        // Delete is in red even when it is not the one Enter would press.
+        let color = match (selected, danger) {
+            (true, false) => on_accent(),
+            (false, true) => DANGER_COLOR,
             _ => TEXT_COLOR,
         };
         text.draw_strong(canvas, label_left, buttons_top + pad / 2, px, color, label);
-        drawn[index] = [button_left, buttons_top, button_width, button_height];
+        drawn.push([button_left, buttons_top, button_width, button_height]);
     }
     drawn
 }
@@ -2771,7 +2916,7 @@ pub(super) fn draw_selection(canvas: &mut Canvas, text: &mut Text, field: &TextF
 /// Move to… and Copy to…, are listed under it, `picked` lit, and where
 /// each was drawn is given back, for a click.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn draw_prompt(canvas: &mut Canvas, text: &mut Text, icon: &str, title: &str, field: &TextField, hint: &str, px: u32, choices: &[String], picked: Option<usize>) -> Vec<[i32; 4]> {
+pub(super) fn draw_prompt(canvas: &mut Canvas, text: &mut Text, icon: &str, title: &str, field: &TextField, hint: &str, px: u32, (label, sign): (&str, &str), choices: &[String], picked: Option<usize>) -> Vec<[i32; 4]> {
     let typed = field.string();
     let before_cursor: String = field.text[..field.cursor].iter().collect();
     let pad = px as i32;
@@ -2779,8 +2924,8 @@ pub(super) fn draw_prompt(canvas: &mut Canvas, text: &mut Text, icon: &str, titl
     let small = (px * 5 / 6).max(11);
     let heading = format!("{icon}  {title}");
     let hint = format!("{hint}  ·  Esc to cancel");
-    let folder = commands::icons::FOLDER_INPUT;
-    let choice_widest = choices.iter().map(|choice| text.width(&format!("{folder}  {choice}"), px)).max().unwrap_or(0);
+    let row_words = |choice: &str| if sign.is_empty() { choice.to_string() } else { format!("{sign}  {choice}") };
+    let choice_widest = choices.iter().map(|choice| text.width(&row_words(choice), px)).max().unwrap_or(0);
     let widest = text.width(&typed, px).max(text.width(&heading, px)).max(text.width(&hint, small)).max(choice_widest);
     let width = (widest + 5 * pad).max(px as i32 * 32).min(canvas.width);
     let field_height = line_height + pad;
@@ -2812,7 +2957,7 @@ pub(super) fn draw_prompt(canvas: &mut Canvas, text: &mut Text, icon: &str, titl
         return Vec::new();
     }
     let label_top = hint_top + line_height + pad;
-    text.draw(canvas, left + 3 * pad / 2, label_top, small, DIM_TEXT_COLOR, "Recent  ·  click, or ↑ ↓");
+    text.draw(canvas, left + 3 * pad / 2, label_top, small, DIM_TEXT_COLOR, &format!("{label}  ·  click, or ↑ ↓"));
     let mut rows = Vec::new();
     for (at, choice) in choices.iter().enumerate() {
         let place = [field_left, label_top + line_height + at as i32 * row_height, field_width, row_height];
@@ -2820,7 +2965,7 @@ pub(super) fn draw_prompt(canvas: &mut Canvas, text: &mut Text, icon: &str, titl
             canvas.round_fill(place[0], place[1], place[2], place[3], pad / 3, accent(), 256);
         }
         let color = if picked == Some(at) { on_accent() } else { TEXT_COLOR };
-        let label = clipped(text, &format!("{folder}  {choice}"), field_width - pad, px);
+        let label = clipped(text, &row_words(choice), field_width - pad, px);
         text.draw(canvas, place[0] + pad / 2, place[1] + (row_height - line_height) / 2, px, color, &label);
         rows.push(place);
     }

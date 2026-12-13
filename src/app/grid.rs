@@ -235,6 +235,7 @@ impl App {
     /// to be seen, another takes its place and is shown.
     pub(super) fn shuffle(&mut self) {
         (self.sort, self.reversed, self.shuffled) = (None, false, true);
+        self.playing.arranged = false;
         let held = self.list[self.focus()];
         let stays = self.grid.is_some() || self.strip_visible() || self.show_list;
         let pos = self.pos;

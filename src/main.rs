@@ -11,6 +11,7 @@ mod heif;
 mod hdrmeta;
 mod info;
 mod history;
+mod lists;
 mod loader;
 mod meta;
 mod mpv;
@@ -171,6 +172,21 @@ fn main() -> ExitCode {
     // another jog is in it too.
     let _release = remote::Release;
     serve::set_debug(options.debug);
+    // `-`: the paths are piped in.
+    if options.paths.iter().any(|path| path.as_os_str() == "-") {
+        match lists::from_stdin() {
+            Ok(piped) => {
+                let at = options.paths.iter().position(|path| path.as_os_str() == "-").unwrap_or(0);
+                options.paths.retain(|path| path.as_os_str() != "-");
+                options.paths.splice(at..at, piped);
+            }
+            Err(error) => eprintln!("jog: cannot read the paths piped in: {error}"),
+        }
+        if options.paths.is_empty() {
+            eprintln!("jog: no paths piped in");
+            return ExitCode::FAILURE;
+        }
+    }
     let mut output = options.output_dir.take().into_iter().collect::<Vec<_>>();
     if let Err(error) = remote::open_all(&mut options.paths, &cwd).and_then(|()| remote::open_all(&mut output, &cwd)) {
         eprintln!("jog: {error}");
@@ -179,13 +195,31 @@ fn main() -> ExitCode {
     options.output_dir = output.pop();
 
     let started = std::time::Instant::now();
+    // A playlist named is what is open, to be saved to again: the first of
+    // them, any others only read.
+    if options.listing.filelist.is_none() {
+        if let Some(at) = options.paths.iter().position(|path| lists::is_list(path)) {
+            options.listing.filelist = Some(options.paths.remove(at));
+        }
+    }
+    let mut addresses = options.paths.clone();
+    if let Some(list) = &options.listing.filelist {
+        for host in lists::hosts(list) {
+            if let Err(error) = remote::open_all(&mut [std::path::PathBuf::from(format!("{host}:/"))], &cwd) {
+                eprintln!("jog: {error}");
+            }
+        }
+        if let Ok(found) = lists::read(list) {
+            addresses.extend(found.paths);
+        }
+    }
     // Shown as soon as the first files are found, the rest listed on other
     // threads and coming in as they are: unless what was asked for needs
     // all of them first, as a file to start at, a filter, a conversion or
     // --info do.
     // Web addresses named: what each is, from its first bytes, before
     // anything is listed or opened.
-    files::probe_urls(&options.paths);
+    files::probe_urls(&addresses);
     let whole_first = options.listing.start_at.is_some() || options.filter.is_some() || options.convert_to.is_some() || options.info;
     let mut scanning = None;
     let playlist = if whole_first {
@@ -288,6 +322,7 @@ fn main() -> ExitCode {
     if let Some(scan) = scanning {
         app.keep_scanning(scan, started);
     }
+    app.note_listed();
     if benchmark {
         app.start_benchmark(started);
     }

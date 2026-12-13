@@ -53,6 +53,7 @@ fn folder(name: &str) -> PathBuf {
     std::fs::create_dir_all(dir.join("pictures")).unwrap();
     fixture(false).save(dir.join("pictures/a.png")).unwrap();
     fixture(true).save(dir.join("pictures/b.png")).unwrap();
+    std::fs::write(dir.join("trip.txt"), "gone/c.png\npictures/a.png\npictures/b.png\n").unwrap();
     dir
 }
 
@@ -133,6 +134,12 @@ fn shortcuts() {
 #[test]
 fn find_box() {
     check("find", "{Ctrl+k}>sort{Wait}", 500);
+}
+
+/// A playlist with a file that is not there, changed, and one marked.
+#[test]
+fn playlist() {
+    check("playlist", "p{Wait}{Ctrl+k}>add files{Wait}{Enter}/tmp/jog-screens/playlist/trip.txt{Enter}{Wait}{Wait}x{Wait}", 2500);
 }
 
 #[test]

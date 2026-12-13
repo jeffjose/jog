@@ -208,14 +208,13 @@ impl App {
         self.refresh();
     }
 
-    /// Which button of the delete confirmation is at a window position:
-    /// `true` for Delete, `false` for Cancel.
-    pub(super) fn confirm_button_at(&self, x: f64, y: f64) -> Option<bool> {
+    /// Which button of the question up is at a window position.
+    pub(super) fn confirm_button_at(&self, x: f64, y: f64) -> Option<usize> {
         let confirm = self.confirm.as_ref()?;
         let on = |[left, top, width, height]: [i32; 4]| {
             (left..left + width).contains(&(x as i32)) && (top..top + height).contains(&(y as i32))
         };
-        confirm.drawn.iter().position(|place| on(*place)).map(|button| button == 1)
+        confirm.drawn.iter().position(|place| on(*place))
     }
 
     /// What a menu item is called. Copying and moving name the folder
@@ -241,23 +240,46 @@ impl App {
             many => format!("Delete {} marked images?", many.len()),
         };
         self.menu = None;
-        self.confirm = Some(Confirm { question, yes: false, ids, drawn: [[0; 4]; 2] });
+        self.confirm = Some(Confirm { question, note: "This cannot be undone.".to_string(), kind: ConfirmKind::Delete(ids), at: 0, drawn: Vec::new() });
         self.redraw();
     }
 
     pub(super) fn confirm_key(&mut self, key: Key<&str>, event_loop: &ActiveEventLoop) {
         let Some(confirm) = &mut self.confirm else { return };
+        let last = confirm.kind.buttons().len() - 1;
+        let leaving = confirm.kind == ConfirmKind::Leave;
         match key {
-            Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::Tab) => confirm.yes = !confirm.yes,
-            Key::Character("y" | "Y") => confirm.yes = true,
+            Key::Named(NamedKey::ArrowLeft) => confirm.at = confirm.at.checked_sub(1).unwrap_or(last),
+            Key::Named(NamedKey::ArrowRight | NamedKey::Tab) => confirm.at = if confirm.at == last { 0 } else { confirm.at + 1 },
             Key::Character("n" | "N") | Key::Named(NamedKey::Escape) => self.confirm = None,
-            Key::Named(NamedKey::Enter) => {}
+            // Enter takes the button lit; a letter is one in one press.
+            Key::Named(NamedKey::Enter) => {
+                let at = confirm.at;
+                self.answer(at, event_loop);
+            }
+            Key::Character("y" | "Y") => self.answer(last, event_loop),
+            Key::Character("d" | "D") if leaving => self.answer(1, event_loop),
+            Key::Character("s" | "S") if leaving => self.answer(2, event_loop),
             _ => return,
         }
-        // Enter takes the highlighted answer; y is a yes in one press.
-        if matches!(key, Key::Named(NamedKey::Enter) | Key::Character("y" | "Y")) {
-            if let Some(Confirm { yes: true, ids, .. }) = self.confirm.take() {
-                self.delete(&ids, event_loop);
+        self.redraw();
+    }
+
+    /// One of a question's buttons pressed.
+    pub(super) fn answer(&mut self, button: usize, event_loop: &ActiveEventLoop) {
+        let Some(confirm) = self.confirm.take() else { return };
+        match (confirm.kind, button) {
+            (_, 0) => {}
+            (ConfirmKind::Delete(ids), _) => self.delete(&ids, event_loop),
+            (ConfirmKind::Leave, button) => {
+                if button == 2 {
+                    self.save_playlist();
+                    // Written before jog goes, or why not said, and it stays.
+                    if !self.finish_writing() || self.prompt.is_some() {
+                        return;
+                    }
+                }
+                self.leave(event_loop);
             }
         }
         self.redraw();
@@ -293,6 +315,13 @@ impl App {
     }
 
     pub(super) fn undo(&mut self, event_loop: &ActiveEventLoop) {
+        // The list alone, no file to wait for.
+        if matches!(self.undo.last(), Some(Undo::List(_))) {
+            if let Some(Undo::List(edit)) = self.undo.pop() {
+                self.turn_edit(edit, true, event_loop);
+            }
+            return;
+        }
         if !self.undo.is_empty() && self.dry(|_| vec!["undo the last copy, move, rename or convert".to_string()], "would undo") {
             return;
         }
@@ -345,6 +374,7 @@ impl App {
             // The original was kept aside: it goes back, and is not kept
             // for Redo.
             Some(Undo::Replaced { id, path, backup }) => self.restore_original(id, &path, &backup),
+            Some(Undo::List(edit)) => self.turn_edit(edit, true, event_loop),
         }
     }
 
@@ -357,11 +387,18 @@ impl App {
 
     /// Does again what Undo last took back.
     pub(super) fn redo(&mut self, event_loop: &ActiveEventLoop) {
+        if matches!(self.redo.last(), Some(Redo::List(_))) {
+            if let Some(Redo::List(edit)) = self.redo.pop() {
+                self.turn_edit(edit, false, event_loop);
+            }
+            return;
+        }
         if filework::busy() {
             return self.toast("Still moving · one moment");
         }
         match self.redo.pop() {
             None => self.toast("Nothing to redo"),
+            Some(Redo::List(edit)) => self.turn_edit(edit, false, event_loop),
             Some(Redo::Moved(moved)) => {
                 let (mut gone, mut again) = (Vec::new(), Vec::new());
                 for item in moved {
@@ -404,6 +441,7 @@ impl App {
     pub(super) fn set_path(&mut self, id: usize, path: PathBuf) {
         self.loader.set_path(id, path.clone());
         self.files[id] = path;
+        self.note_renamed(id);
     }
 
     /// Converts the target files on another thread; `Event::Converted`
@@ -649,6 +687,15 @@ impl App {
             self.pick_recent(*named == NamedKey::ArrowDown);
             return self.redraw();
         }
+        if self.prompt.as_ref().is_some_and(|prompt| prompt.kind == PromptKind::ChangeFolder) {
+            return self.folder_key(key, event_loop);
+        }
+        // Up and Down pick how a playlist writes its paths.
+        let saving = self.prompt.as_ref().is_some_and(|prompt| matches!(prompt.kind, PromptKind::SaveList { .. }));
+        if let (true, Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown)) = (saving, &key) {
+            self.recent_pick = Some(usize::from(self.recent_pick != Some(1)));
+            return self.redraw();
+        }
         let Some(prompt) = &mut self.prompt else { return };
         match key {
             Key::Named(NamedKey::Escape) => self.prompt = None,
@@ -672,6 +719,20 @@ impl App {
                     self.prompt = None;
                     self.fit_size(&typed);
                 }
+                // The box stays up while the name is taken, or no good.
+                PromptKind::SaveList { marked } => {
+                    let typed = prompt.field.string();
+                    self.finish_save(marked, &typed);
+                }
+                PromptKind::OpenList | PromptKind::AddFiles => {
+                    let (kind, typed) = (prompt.kind, prompt.field.string());
+                    self.prompt = None;
+                    match kind {
+                        PromptKind::OpenList => self.open_list(&typed),
+                        _ => self.add_to_list(&typed),
+                    }
+                }
+                PromptKind::ChangeFolder => {}
                 // The box stays up while the name is taken.
                 PromptKind::EditCopy => {
                     let typed = prompt.field.string();
@@ -717,14 +778,16 @@ impl App {
         let base = match prompt.kind {
             PromptKind::Rename => self.files[prompt.id].parent().map(Path::to_path_buf).unwrap_or_default(),
             PromptKind::SendTo { .. } => PathBuf::new(),
-            PromptKind::TrackFile => PathBuf::new(),
-            PromptKind::SaveWorkspace | PromptKind::SectionName { .. } | PromptKind::FitSize | PromptKind::TrackLanguage(_) | PromptKind::TrackTitle(_) | PromptKind::EditCopy => return,
+            PromptKind::TrackFile | PromptKind::SaveList { .. } | PromptKind::OpenList | PromptKind::AddFiles => PathBuf::new(),
+            PromptKind::SaveWorkspace | PromptKind::SectionName { .. } | PromptKind::FitSize | PromptKind::TrackLanguage(_) | PromptKind::TrackTitle(_) | PromptKind::EditCopy | PromptKind::ChangeFolder => return,
         };
         let before: String = prompt.field.text[..prompt.field.cursor].iter().collect();
         if before.starts_with('@') {
             return;
         }
-        let Some(done) = complete_folder(&base, &before) else { return self.toast("No match") };
+        // Where a file is named, its name is finished too.
+        let files = matches!(prompt.kind, PromptKind::SaveList { .. } | PromptKind::OpenList | PromptKind::AddFiles);
+        let Some(done) = complete_path(&base, &before, files) else { return self.toast("No match") };
         let Some(prompt) = &mut self.prompt else { return };
         let after = prompt.field.text.split_off(prompt.field.cursor);
         prompt.field.cursor = done.chars().count();
@@ -761,6 +824,7 @@ impl App {
                 Some(if dir.is_dir() { format!("→ {shown}") } else { format!("→ {shown}  (new folder)") })
             }
             PromptKind::EditCopy => self.edit_copy_hint(typed),
+            PromptKind::SaveList { .. } if self.replace_asked.as_deref() == Some(typed) => Some("Exists  ·  Enter again to replace it".to_string()),
             _ => None,
         }
     }

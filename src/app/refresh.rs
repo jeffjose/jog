@@ -65,11 +65,16 @@ impl App {
         // What a triage decided is looked up again for the files as they
         // are numbered now.
         self.verdicts.borrow_mut().clear();
+        if self.playing.file.is_some() {
+            self.look_for_missing();
+        }
         let seen: HashSet<&Path> = self.files.iter().map(PathBuf::as_path).collect();
         let fresh: Vec<PathBuf> = listed.iter().filter(|path| !seen.contains(path.as_path())).cloned().collect();
         let exists = |id: &usize| self.files[*id].exists();
         let total = self.filter.as_ref().map_or(&self.list, |(_, all)| all);
-        let gone: HashSet<usize> = total.iter().copied().filter(|id| !exists(id)).collect();
+        // A playlist keeps what is not there, and says so.
+        let playlist = self.playing.file.is_some();
+        let gone: HashSet<usize> = total.iter().copied().filter(|id| !playlist && !exists(id)).collect();
         // With every file gone there would be nothing to show: leave them.
         let gone = if gone.len() == total.len() && fresh.is_empty() { HashSet::new() } else { gone };
         if fresh.is_empty() && gone.is_empty() {
@@ -112,11 +117,14 @@ impl App {
 
         // Put the newcomers where the order has them. A shuffled list has
         // no such place, so there they stay at the end.
-        let (sort, reversed, shuffled) = (self.sort, self.reversed, self.shuffled);
+        let (sort, reversed, shuffled, arranged) = (self.sort, self.reversed, self.shuffled, self.playing.arranged);
         let place: HashMap<&Path, usize> = listed.iter().enumerate().map(|(at, path)| (path.as_path(), at)).collect();
         let order = |ids: &mut Vec<usize>, files: &[PathBuf]| {
             match sort {
                 _ if shuffled => return,
+                // Nor has one in an order made by hand; what jog made has the
+                // place it was listed at.
+                None if arranged && taking != Taking::Adopting => return,
                 Some(sort) => files::sort_ids(ids, files, sort),
                 None => ids.sort_by_key(|id| place.get(files[*id].as_path()).copied().unwrap_or(usize::MAX)),
             }

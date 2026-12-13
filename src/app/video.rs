@@ -1359,25 +1359,6 @@ impl App {
         Some(pos)
     }
 
-    pub(super) fn remove_current(&mut self, event_loop: &ActiveEventLoop) {
-        let id = self.list.remove(self.pos);
-        self.transforms.remove(&id);
-        self.marks.remove(&id);
-        if let Some((_, all)) = &mut self.filter {
-            all.retain(|other| *other != id);
-        }
-        if !self.refill(event_loop) {
-            return;
-        }
-        if self.pos >= self.list.len() {
-            self.pos = 0;
-        }
-        self.error = None;
-        self.reset_view();
-        self.request();
-        self.refresh();
-    }
-
     /// Called when files have left the list. If none of a kept search's
     /// matches remain, goes back to all the files; if no files remain at
     /// all, quits. Returns whether there is still something to show.

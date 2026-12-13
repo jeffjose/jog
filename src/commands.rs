@@ -168,7 +168,23 @@ pub enum Command {
     Trash,
     Delete,
     Save,
+    /// Save the playlist to its file; or the list, or the marked files of
+    /// it, to one that is asked for.
+    SavePlaylist,
     SaveFilelist,
+    OpenPlaylist,
+    AddFiles,
+    /// Say that the files of a folder are now in another.
+    ChangeFolder,
+    RemoveMissing,
+    /// The playlist as its file has it.
+    BackToSaved,
+    /// What can be done with the playlist, under its name.
+    PlaylistMenu,
+    /// The marked files to the top of the list; one row up or down.
+    MarksToTop,
+    MoveUp,
+    MoveDown,
     Action(usize),
     Mark,
     MarkMenu,
@@ -388,6 +404,8 @@ pub fn for_key(key: Key<&str>, modifiers: ModifiersState, numpad: bool) -> Optio
             "h" => ToggleSlideshow,
             "w" => SizeToImage,
             "r" => Reload,
+            "s" if modifiers.control_key() && !modifiers.shift_key() => SavePlaylist,
+            "S" | "s" if modifiers.control_key() => SaveFilelist,
             "S" => Save,
             "K" => ConvertPanel,
             "N" => Activity,
@@ -421,6 +439,10 @@ pub enum Applies {
     Filtered,
     /// Only while the list holds both pictures and videos.
     Mixed,
+    /// Only with the playlist changed since it was saved.
+    ChangedFile,
+    /// Only while files of the playlist are not there.
+    Missing,
 }
 
 pub struct MenuItem {
@@ -518,6 +540,8 @@ pub mod icons {
     pub const CLIPBOARD: &str = "\u{e089}";
     pub const MINUS: &str = "\u{e11f}";
     pub const PLUS: &str = "\u{e714}";
+    pub const REORDER: &str = "\u{e715}";
+    pub const SAVE: &str = "\u{e716}";
     pub const TRASH: &str = "\u{e18d}";
     pub const CIRCLE_X: &str = "\u{e088}";
     pub const BUG: &str = "\u{e20b}";
@@ -579,6 +603,7 @@ pub fn icon(item: &MenuItem) -> &'static str {
             "Sort" => SORT,
             "Marks" => STAR,
             "File" => FILE,
+            "Playlist" => LIST,
             "Debug" => BUG,
             "Triage" => FLAG,
             "Go" => CHEVRONS_RIGHT,
@@ -688,7 +713,14 @@ pub fn command_icon(command: Command) -> &'static str {
         Activity => LIST,
         TravelBack => ARROW_LEFT,
         TravelForward => ARROW_RIGHT,
-        CopyName | CopyViewedName | CopyViewedPath | CopyViewedSize | SaveFilelist => COPY,
+        CopyName | CopyViewedName | CopyViewedPath | CopyViewedSize => COPY,
+        SavePlaylist | SaveFilelist => SAVE,
+        OpenPlaylist => LIST,
+        AddFiles => PLUS,
+        ChangeFolder => FOLDER_INPUT,
+        RemoveMissing => LIST_X,
+        BackToSaved => ROTATE_CCW,
+        MoveUp | MoveDown | MarksToTop => ARROW_UP_DOWN,
         CopyViewedFolder => FOLDERS,
         CopyBarTitle | CopyTime | CopyDetail(_) | CopyDetails => COPY,
         CopyPath | CopyShell => CLIPBOARD,
@@ -737,6 +769,7 @@ pub const MENU: &[Option<MenuItem>] = &[
     submenu("Sort", SORT, Applies::Always),
     submenu("Marks", MARKS, Applies::Always),
     submenu("File", FILE, Applies::Always),
+    submenu("Playlist", PLAYLIST, Applies::Always),
     submenu("Debug", DEBUG, Applies::Always),
     None,
     item("Keyboard shortcuts", "?", Command::ToggleHelp),
@@ -897,6 +930,7 @@ const MARKS: &[Option<MenuItem>] = &[
     item("Mark all", "", Command::MarkAll),
     item("Invert marks", "", Command::InvertMarks),
     item("Show only marked", "", Command::OnlyMarked),
+    item("Move to the top of the list", "", Command::MarksToTop),
     item("Clear all marks", "", Command::ClearMarks),
 ];
 
@@ -911,7 +945,6 @@ const FILE: &[Option<MenuItem>] = &[
     item("Inspect metadata", "F3", Command::Inspect),
     image_item("Save a copy", "S", Command::Save),
     video_item("Save this frame", "S", Command::Save),
-    item("Save the file list", "L", Command::SaveFilelist),
     item("Undo", "u", Command::Undo),
     item("Redo", "U", Command::Redo),
     item("Activity", "N", Command::Activity),
@@ -926,6 +959,20 @@ const FILE: &[Option<MenuItem>] = &[
     item("Delete…", "D", Command::Delete),
     None,
     item("Save folder as workspace…", "", Command::SaveWorkspace),
+];
+
+/// The playlist's menu: the list as something to keep and change.
+pub const PLAYLIST: &[Option<MenuItem>] = &[
+    Some(MenuItem { label: "Save", keys: "Ctrl+S", command: Command::SavePlaylist, applies: Applies::ChangedFile, sub: &[] }),
+    item("Save as…", "L", Command::SaveFilelist),
+    Some(MenuItem { label: "Back to saved", keys: "", command: Command::BackToSaved, applies: Applies::ChangedFile, sub: &[] }),
+    item("Undo", "u", Command::Undo),
+    None,
+    item("Open playlist…", "", Command::OpenPlaylist),
+    item("Add files…", "", Command::AddFiles),
+    None,
+    item("Change folder…", "", Command::ChangeFolder),
+    Some(MenuItem { label: "Remove missing", keys: "", command: Command::RemoveMissing, applies: Applies::Missing, sub: &[] }),
 ];
 
 const DEBUG: &[Option<MenuItem>] = &[
@@ -1069,6 +1116,8 @@ pub const LIST_MENU: &[Option<MenuItem>] = &[
     item("Copy for the shell", "Y", Command::CopyShell),
     item("Run a command on it…", "!", Command::Shell),
     None,
+    item("Move up", "Alt+↑", Command::MoveUp),
+    item("Move down", "Alt+↓", Command::MoveDown),
     item("Remove from list", "Del", Command::Remove),
     item("Move to trash", "Ctrl+Del", Command::Trash),
     item("Delete…", "D", Command::Delete),
@@ -1196,7 +1245,9 @@ pub const MARK_MENU: &[Option<MenuItem>] = &[
     item("Copy file names", "c", Command::CopyName),
     item("Copy full paths", "C", Command::CopyPath),
     item("Copy for the shell", "Y", Command::CopyShell),
-    item("Save list to a file", "L", Command::SaveFilelist),
+    item("Save as a playlist…", "L", Command::SaveFilelist),
+    item("Move to the top of the list", "", Command::MarksToTop),
+    item("Remove from list", "Del", Command::Remove),
     None,
     item("Convert…", "K", Command::ConvertPanel),
     submenu("Convert to", CONVERT_PICTURE, Applies::Images),
@@ -1337,6 +1388,13 @@ pub const HELP: &[&[(&str, &[(&str, &str)])]] = &[
                 ("_  |", "Flip / mirror"),
             ],
         ),
+        (
+            "Playlist",
+            &[
+                ("Ctrl+S  L", "Save / save as, or the marked alone"),
+                ("Drag its number  Alt+Up", "Move a row of the file list"),
+            ],
+        ),
     ],
     &[
         (
@@ -1379,11 +1437,11 @@ pub const HELP: &[&[(&str, &[(&str, &str)])]] = &[
                 ("v", "Compare: the two marked, or the only two"),
                 ("N", "Activity: conversions and messages"),
                 ("e", "Edit: draw, blur, crop, redact…; Ctrl+S saves"),
-                ("u", "Undo copy, move, rename or an edit saved over"),
-                ("Delete", "Remove from the list"),
+                ("u", "Undo copy, move, rename, a change to the list…"),
+                ("Delete", "Remove from the list, the marked if any"),
                 ("Ctrl+Delete", "Move to trash"),
                 ("D", "Delete for good (asks)"),
-                ("S  L", "Save a copy, or of a video the frame / the file list"),
+                ("S", "Save a copy, or of a video the frame"),
                 ("Enter  1-9", "Run an action"),
             ],
         ),

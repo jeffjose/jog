@@ -48,6 +48,7 @@ impl App {
                     repeating = name.starts_with("Held+");
                     let (held, name) = match name.split_once('+') {
                         Some(("Shift", name)) => (ModifiersState::SHIFT, name),
+                        Some(("Alt", name)) => (ModifiersState::ALT, name),
                         Some(("Ctrl", name)) => match name.strip_prefix("Shift+") {
                             Some(name) => (ModifiersState::CONTROL | ModifiersState::SHIFT, name),
                             None => (ModifiersState::CONTROL, name),

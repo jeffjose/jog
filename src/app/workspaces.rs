@@ -35,7 +35,7 @@ impl App {
                 if start == Start::Random {
                     self.rng.shuffle(&mut list);
                 }
-                Kept { list, pos: 0, cursor: 0, filter: None, filter_from: Vec::new(), sort: sort.filter(|_| start != Start::Random), reversed, shuffled: start == Start::Random }
+                Kept { list, pos: 0, cursor: 0, filter: None, filter_from: Vec::new(), sort: sort.filter(|_| start != Start::Random), reversed, shuffled: start == Start::Random, playing: Playing::default() }
             }
         };
         let leaving = Kept {
@@ -47,7 +47,10 @@ impl App {
             sort: self.sort,
             reversed: self.reversed,
             shuffled: self.shuffled,
+            playing: std::mem::take(&mut self.playing),
         };
+        self.forget_edits();
+        self.missing.clear();
         self.spaces[self.space].kept = Some(leaving);
         self.space = to;
 
@@ -61,7 +64,10 @@ impl App {
         let count = incoming.list.len();
         (self.filter, self.sort, self.reversed, self.shuffled) = (incoming.filter, incoming.sort, incoming.reversed, incoming.shuffled);
         self.filter_from = incoming.filter_from;
+        self.playing = incoming.playing;
         (self.list, self.pos) = (incoming.list, incoming.pos.min(last));
+        self.note_listed();
+        self.look_for_missing();
         // A session gone to for the first time is landed in where it was left.
         if let Some(spot) = self.spaces[to].spot.take() {
             self.take_up(spot);
@@ -172,10 +178,11 @@ impl App {
     /// The ids of some files, those not seen before being taken on. Files
     /// seen before, in whatever workspace, keep the ids they have.
     pub(super) fn ids_for(&mut self, found: Vec<PathBuf>) -> Vec<usize> {
-        let known: HashMap<PathBuf, usize> = self.files.iter().cloned().enumerate().map(|(id, path)| (path, id)).collect();
+        let mut known: HashMap<PathBuf, usize> = self.files.iter().cloned().enumerate().map(|(id, path)| (path, id)).collect();
         let mut list = Vec::with_capacity(found.len());
         for path in found {
-            list.push(known.get(&path).copied().unwrap_or_else(|| {
+            // Taken once: a playlist may have a file twice, each its own row.
+            list.push(known.remove(&path).unwrap_or_else(|| {
                 self.loader.add_file(path.clone());
                 self.files.push(path);
                 self.files.len() - 1

@@ -81,6 +81,8 @@ impl App {
                     Applies::Videos => video,
                     Applies::Filtered => self.filter.is_some(),
                     Applies::Mixed => self.mixed(),
+                    Applies::ChangedFile => self.playing.file.is_some() && self.list_changed(),
+                    Applies::Missing => self.missing_count() > 0,
                 };
                 match item.command {
                     _ if !applies => {}
@@ -579,6 +581,7 @@ impl App {
 
     pub(super) fn sort_by(&mut self, sort: Sort) {
         (self.sort, self.shuffled) = (Some(sort), false);
+        self.playing.arranged = false;
         let reversed = self.reversed;
         self.reorder(|ids, files| {
             files::sort_ids(ids, files, sort);
@@ -643,6 +646,8 @@ impl App {
                 | Command::Trash
                 | Command::MarkMenu
                 | Command::SaveFilelist
+                | Command::SavePlaylist
+                | Command::Remove
                 | Command::Search
                 | Command::ClearFilter
                 | Command::ShowAllHere

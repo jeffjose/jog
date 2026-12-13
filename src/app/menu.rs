@@ -55,6 +55,8 @@ impl App {
             Applies::Videos => videos > 0,
             Applies::Filtered => self.filter.is_some(),
             Applies::Mixed => self.mixed(),
+            Applies::ChangedFile => self.playing.file.is_some() && self.list_changed(),
+            Applies::Missing => self.missing_count() > 0,
         };
         let mut entries: Vec<Option<&'static MenuItem>> = Vec::new();
         for entry in all_entries {
@@ -110,6 +112,18 @@ impl App {
             title,
             sub: None,
             upward: false,
+        }
+    }
+
+    /// The playlist's menu, under its name.
+    pub(super) fn open_playlist_menu(&mut self) {
+        self.menu = None;
+        let heading = self.list_extra.borrow().iter().find(|button| button.command == Command::PlaylistMenu).map(|button| (button.x, button.y + button.height));
+        let left = self.list_panel().map_or(0, |panel| panel.left);
+        let popped = self.popped(Popped::List);
+        match heading.filter(|_| !popped) {
+            Some((x, y)) => self.menu = Some(self.build_menu(commands::PLAYLIST, None, (left + x, y))),
+            None => self.open_menu(commands::PLAYLIST, Some("Playlist".to_string())),
         }
     }
 

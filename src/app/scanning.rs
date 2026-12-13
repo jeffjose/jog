@@ -178,6 +178,7 @@ impl App {
             eprintln!("jog: {} files, all listed in {:.1?}", self.files.len(), scan.started.elapsed());
         }
         self.toast(format!("Listed  ·  {}", grouped(self.total())));
+        self.note_listed();
     }
 
     /// What the scan found while the search box was open, taken in now it

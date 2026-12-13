@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
+use crate::lists;
 use crate::rng::Rng;
 
 /// Formats the built-in decoders read.
@@ -89,12 +90,22 @@ static PROBED: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, ExtKin
 /// Looks at what each web address is: the first bytes of it fetched, and a
 /// picture if they are one jog knows, whatever its name says; else a video
 /// or a page with one, for the player. All at once, each on its own thread.
+/// How many web addresses are asked about at once, and past how many in
+/// all only those whose names do not say are.
+const PROBES: usize = 32;
+
 pub fn probe_urls(paths: &[PathBuf]) {
-    let urls: Vec<PathBuf> = paths.iter().filter(|path| is_url(path)).cloned().collect();
-    let found: Vec<(PathBuf, ExtKind)> = std::thread::scope(|scope| {
-        let probes: Vec<_> = urls.iter().map(|url| scope.spawn(move || (url.clone(), probe_url(url)))).collect();
-        probes.into_iter().filter_map(|probe| probe.join().ok()).collect()
-    });
+    let mut urls: Vec<PathBuf> = paths.iter().filter(|path| is_url(path)).cloned().collect();
+    if urls.len() > PROBES {
+        urls.retain(|url| extension(url).is_none_or(|ext| classify_ext(ext) == ExtKind::Other));
+    }
+    let mut found: Vec<(PathBuf, ExtKind)> = Vec::new();
+    for urls in urls.chunks(PROBES) {
+        std::thread::scope(|scope| {
+            let probes: Vec<_> = urls.iter().map(|url| scope.spawn(move || (url.clone(), probe_url(url)))).collect();
+            found.extend(probes.into_iter().filter_map(|probe| probe.join().ok()));
+        });
+    }
     let mut probed = PROBED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     probed.get_or_insert_with(Default::default).extend(found);
 }
@@ -195,6 +206,11 @@ fn of_kind(path: &Path, only: Option<Only>) -> bool {
     }
 }
 
+/// Whether a file is a picture or a video by its name.
+pub fn is_known(path: &Path) -> bool {
+    kind_of(path) != ExtKind::Other
+}
+
 fn is_supported(path: &Path) -> bool {
     kind_of(path) != ExtKind::Other || is_url(path)
 }
@@ -248,8 +264,8 @@ fn gather(args: &[PathBuf], listing: &Listing, report: bool) -> Playlist {
     let start_at = listing.start_at.clone();
 
     if let Some(list) = &listing.filelist {
-        match std::fs::read_to_string(list) {
-            Ok(text) => files.extend(text.lines().filter(|l| !l.is_empty()).map(PathBuf::from).filter(|path| of_kind(path, listing.only))),
+        match lists::read(list) {
+            Ok(found) => take_list(found, listing, &mut files),
             Err(error) => eprintln!("jog: cannot read file list {}: {error}", list.display()),
         }
     }
@@ -260,6 +276,8 @@ fn gather(args: &[PathBuf], listing: &Listing, report: bool) -> Playlist {
             for arg in args {
                 if arg.is_dir() {
                     list_dir(arg, listing.recursive, listing.only, &mut files);
+                } else if let Some(found) = list_named(arg) {
+                    take_list(found, listing, &mut files);
                 } else if is_url(arg) {
                     // A web address, fetched or streamed when it is shown.
                     files.push(arg.clone());
@@ -291,6 +309,44 @@ fn gather(args: &[PathBuf], listing: &Listing, report: bool) -> Playlist {
         })
         .unwrap_or(0);
     Playlist { files, start }
+}
+
+/// What a playlist among the paths named says, if it is one.
+fn list_named(arg: &Path) -> Option<lists::List> {
+    lists::is_list(arg).then(|| lists::read(arg).ok())?
+}
+
+/// What a line of a playlist is. Only what its name does not say is asked
+/// of the disk: there may be many, and the disk far away.
+enum Line {
+    File,
+    Folder,
+    /// Words that are no path, or a file of some other kind.
+    Nothing,
+}
+
+fn line_kind(path: &Path) -> Line {
+    match is_supported(path) {
+        true => Line::File,
+        false if path.is_dir() => Line::Folder,
+        // A picture need not be named as one.
+        false if path.extension().is_none() && path.exists() => Line::File,
+        // A folder that is not there is missing, not left out unsaid.
+        false if path.as_os_str().as_encoded_bytes().ends_with(b"/") => Line::File,
+        false => Line::Nothing,
+    }
+}
+
+/// The files of a playlist, and those in the folders it names. A file that
+/// is not there is listed all the same.
+fn take_list(found: lists::List, listing: &Listing, files: &mut Vec<PathBuf>) {
+    for path in found.paths {
+        match line_kind(&path) {
+            Line::File if of_kind(&path, listing.only) => files.push(path),
+            Line::Folder => list_dir(&path, listing.recursive, listing.only, files),
+            _ => {}
+        }
+    }
 }
 
 /// The files the command line names as they are now, in listing order: for
@@ -414,9 +470,21 @@ pub fn scan(args: &[PathBuf], listing: &Listing) -> std::sync::mpsc::Receiver<Ve
     // What is named itself, and the file list, at once; the folders to read.
     let mut named = Vec::new();
     let mut heap = BinaryHeap::new();
+    // A playlist: its files, and the folders among them to be read, each
+    // where its line has it.
+    let take = |found: lists::List, place: u32, named: &mut Vec<(PathBuf, Vec<u32>)>, heap: &mut BinaryHeap<Waiting>| {
+        for (at, path) in found.paths.into_iter().enumerate() {
+            let rank = vec![place, at as u32];
+            match line_kind(&path) {
+                Line::File if of_kind(&path, only) => named.push((path, rank)),
+                Line::Folder => heap.push(Waiting { soon: soon(&path), dir: path, rank }),
+                _ => {}
+            }
+        }
+    };
     if let Some(list) = &listing.filelist {
-        match std::fs::read_to_string(list) {
-            Ok(text) => named.extend(text.lines().filter(|l| !l.is_empty()).enumerate().map(|(at, line)| (PathBuf::from(line), vec![0, at as u32])).filter(|(path, _)| of_kind(path, listing.only))),
+        match lists::read(list) {
+            Ok(found) => take(found, 0, &mut named, &mut heap),
             Err(error) => eprintln!("jog: cannot read file list {}: {error}", list.display()),
         }
     }
@@ -425,6 +493,8 @@ pub fn scan(args: &[PathBuf], listing: &Listing) -> std::sync::mpsc::Receiver<Ve
     for (at, arg) in args.iter().enumerate() {
         if arg.is_dir() {
             heap.push(Waiting { dir: arg.clone(), rank: vec![at as u32 + 1], soon: soon(arg) });
+        } else if let Some(found) = list_named(arg) {
+            take(found, at as u32 + 1, &mut named, &mut heap);
         } else if is_url(arg) {
             // A web address, fetched or streamed when it is shown.
             named.push((arg.clone(), vec![at as u32 + 1]));

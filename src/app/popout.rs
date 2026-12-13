@@ -193,6 +193,7 @@ impl App {
                     }
                     Popped::Inspector => {}
                     Popped::List if pressed && *button == MouseButton::Left => self.with_popout(what, |app| app.list_popout_press(event_loop)),
+                    Popped::List if *button == MouseButton::Left => self.with_popout(what, |app| app.drop_row(event_loop)),
                     Popped::List => {}
                 }
                 self.redraw();
@@ -282,6 +283,9 @@ impl App {
     /// under it lights up, and nothing of the main window sees it.
     fn list_popout_moved(&mut self, x: f64, y: f64) {
         self.mouse = (x, y);
+        if matches!(self.drag, Some(Drag::Row { .. })) {
+            return self.drag_row(y);
+        }
         self.list_hover = self.list_row_at(x, y);
     }
 
