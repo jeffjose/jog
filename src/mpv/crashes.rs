@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// What a file has crashed.
@@ -41,9 +42,15 @@ fn file() -> Option<PathBuf> {
     crate::positions::state_dir().map(|dir| dir.join("player-crashes"))
 }
 
+static KNOWN: OnceLock<Mutex<HashMap<PathBuf, Crash>>> = OnceLock::new();
+static NON_EMPTY: AtomicBool = AtomicBool::new(false);
+
 fn known() -> &'static Mutex<HashMap<PathBuf, Crash>> {
-    static KNOWN: OnceLock<Mutex<HashMap<PathBuf, Crash>>> = OnceLock::new();
-    KNOWN.get_or_init(|| Mutex::new(file().and_then(|file| std::fs::read_to_string(file).ok()).map(|text| parse(&text)).unwrap_or_default()))
+    KNOWN.get_or_init(|| {
+        let map = file().and_then(|file| std::fs::read_to_string(file).ok()).map(|text| parse(&text)).unwrap_or_default();
+        NON_EMPTY.store(!map.is_empty(), Ordering::Release);
+        Mutex::new(map)
+    })
 }
 
 fn parse(text: &str) -> HashMap<PathBuf, Crash> {
@@ -74,7 +81,14 @@ pub(super) fn load() {
 
 /// What `path` has crashed before, if anything.
 pub fn crashed_on(path: &Path) -> Option<Crash> {
-    known().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key(path)).copied()
+    if KNOWN.get().is_some() && !NON_EMPTY.load(Ordering::Acquire) {
+        return None;
+    }
+    let map = known().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if map.is_empty() {
+        return None;
+    }
+    map.get(&key(path)).copied()
 }
 
 /// Every file that has crashed a player, and what it crashed, by path.
@@ -90,6 +104,7 @@ pub fn forget_crash(path: &Path) {
     let text = {
         let mut known = known().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         known.remove(&key(path));
+        NON_EMPTY.store(!known.is_empty(), Ordering::Release);
         lines(&known)
     };
     std::thread::spawn(move || write_list(&text));
@@ -117,6 +132,7 @@ pub(super) fn note(path: &Path, gpu: bool) -> Crash {
         _ => crash,
     };
     known.insert(key(path), now);
+    NON_EMPTY.store(true, Ordering::Release);
     write_list(&lines(&known));
     now
 }

@@ -491,7 +491,8 @@ impl App {
             }
         }
         // A player a core, between 4 and 24: past that, stills.
-        let most = std::thread::available_parallelism().map_or(4, |cores| cores.get()).clamp(4, 24);
+        static WALL_MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let most = *WALL_MOST.get_or_init(|| std::thread::available_parallelism().map_or(4, |cores| cores.get()).clamp(4, 24));
         let cursor = self.grid.as_ref().map(|grid| grid.cursor);
         let videos: Vec<&Tile> = tiles.iter().filter(|tile| files::is_video(&self.files[self.list[tile.pos]]) && !self.not_playable(self.list[tile.pos])).collect();
         let mut wanted: Vec<(usize, (u32, u32))> = videos.iter().take(most).map(|tile| (self.list[tile.pos], self.wall_bounds(tile))).collect();
@@ -712,7 +713,7 @@ impl App {
         }
         let tiles = self.wall_page(wall, wall.start, window);
         // What each tile shows: a player's frame, a thumbnail, or nothing yet.
-        let thumbs: Vec<Option<Arc<Frame>>> = tiles.iter().map(|tile| self.loader.thumb(self.list[tile.pos])).collect();
+        let thumbs = self.loader.thumbs_batch(tiles.iter().map(|tile| self.list[tile.pos]));
         let sources: Vec<(Option<&Frame>, u64)> = tiles
             .iter()
             .zip(&thumbs)

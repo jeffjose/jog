@@ -57,7 +57,14 @@ impl Triage {
         Triage { file, verdicts: parse(&text) }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.verdicts.is_empty()
+    }
+
     pub fn of(&self, path: &Path) -> Option<Verdict> {
+        if self.verdicts.is_empty() {
+            return None;
+        }
         self.verdicts.get(&full(path)).copied()
     }
 

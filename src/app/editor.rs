@@ -1088,30 +1088,70 @@ impl Editor {
 /// hundred, one for each, not the two or three a soft edge spreads over.
 fn find_edges(pixels: &[u32], w: usize, h: usize) -> (Vec<f32>, Vec<f32>) {
     use rayon::prelude::*;
-    const STEP: i32 = 24;
+    const STEP: u8 = 24;
     if w < 2 || h < 2 || pixels.len() < w * h {
         return (Vec::new(), Vec::new());
     }
-    let light: Vec<i32> = pixels.par_iter().map(|p| (((p >> 16 & 255) * 3 + (p >> 8 & 255) * 6 + (p & 255)) / 10) as i32).collect();
-    // The longest run along a line of places that change sharply, gaps of
-    // a pixel or two let through, as text over an edge makes.
-    let longest = |n: usize, sharp: &dyn Fn(usize) -> bool| {
-        let (mut best, mut run, mut gap) = (0, 0, 0);
-        for at in 0..n {
-            if sharp(at) {
-                run += 1 + gap;
-                gap = 0;
-                best = best.max(run);
-            } else if run > 0 && gap < 2 {
-                gap += 1;
-            } else {
-                (run, gap) = (0, 0);
+    let light: Vec<u8> = pixels
+        .par_iter()
+        .map(|&p| (((p >> 16 & 255) * 3 + (p >> 8 & 255) * 6 + (p & 255)) / 10) as u8)
+        .collect();
+    let across: Vec<(usize, usize)> = (1..h)
+        .into_par_iter()
+        .map(|y| {
+            let cur = &light[y * w..(y + 1) * w];
+            let prev = &light[(y - 1) * w..y * w];
+            let (mut best, mut run, mut gap) = (0usize, 0usize, 0usize);
+            for (&a, &b) in cur.iter().zip(prev) {
+                if a.abs_diff(b) >= STEP {
+                    run += 1 + gap;
+                    gap = 0;
+                    if run > best {
+                        best = run;
+                    }
+                } else if run > 0 && gap < 2 {
+                    gap += 1;
+                } else {
+                    (run, gap) = (0, 0);
+                }
             }
-        }
-        best
-    };
-    let across: Vec<(usize, usize)> = (1..h).into_par_iter().map(|y| (y, longest(w, &|x| (light[y * w + x] - light[(y - 1) * w + x]).abs() >= STEP))).collect();
-    let down: Vec<(usize, usize)> = (1..w).into_par_iter().map(|x| (x, longest(h, &|y| (light[y * w + x] - light[y * w + x - 1]).abs() >= STEP))).collect();
+            (y, best)
+        })
+        .collect();
+    // Compute vertical edges in cache-friendly row-major order over vertical
+    // strips of 256 columns so every read is sequential in L1 cache.
+    const STRIP: usize = 256;
+    let strips = (w - 1).div_ceil(STRIP);
+    let down: Vec<(usize, usize)> = (0..strips)
+        .into_par_iter()
+        .flat_map_iter(|s| {
+            let x0 = 1 + s * STRIP;
+            let x1 = (x0 + STRIP).min(w);
+            let sw = x1 - x0;
+            let mut best = vec![0usize; sw];
+            let mut run = vec![0usize; sw];
+            let mut gap = vec![0u8; sw];
+            for y in 0..h {
+                let row = &light[y * w..];
+                for i in 0..sw {
+                    let x = x0 + i;
+                    if row[x].abs_diff(row[x - 1]) >= STEP {
+                        run[i] += 1 + gap[i] as usize;
+                        gap[i] = 0;
+                        if run[i] > best[i] {
+                            best[i] = run[i];
+                        }
+                    } else if run[i] > 0 && gap[i] < 2 {
+                        gap[i] += 1;
+                    } else {
+                        run[i] = 0;
+                        gap[i] = 0;
+                    }
+                }
+            }
+            (0..sw).map(move |i| (x0 + i, best[i]))
+        })
+        .collect();
     // Of each few lines together, the strongest; the longest of those.
     let keep = |found: Vec<(usize, usize)>, least: usize| {
         let mut lines: Vec<(usize, usize)> = Vec::new();
@@ -1937,8 +1977,12 @@ impl App {
         if editor.drag.is_some() {
             editor.guides = (Vec::new(), Vec::new());
         }
-        match editor.drag.clone() {
+        // Take `editor.drag` out and match by mutable reference instead of
+        // deep-cloning `before: Doc` on every mouse motion event.
+        let mut drag = editor.drag.take();
+        match &mut drag {
             Some(EditDrag::Draw { from }) => {
+                let from = *from;
                 // A box or a line being drawn rests its end on edges.
                 let last = editor.doc.shapes.len().checked_sub(1);
                 let spans = last.is_some_and(|at| editor.doc.shapes[at].tool.spans());
@@ -1970,19 +2014,20 @@ impl App {
                     }
                 }
             }
-            Some(EditDrag::Move { from, before, was_selected, .. }) => {
+            Some(EditDrag::Move { from, before, moved, .. }) => {
                 // Shift keeps it to across or down, whichever it has gone
                 // further.
                 let (mut dx, mut dy) = (p.0 - from.0, p.1 - from.1);
                 if shift {
                     if dx.abs() >= dy.abs() { dy = 0.0 } else { dx = 0.0 }
                 }
-                editor.move_selected(&before, (dx, dy), free);
-                editor.drag = Some(EditDrag::Move { from, before, moved: true, was_selected });
+                editor.move_selected(before, (dx, dy), free);
+                *moved = true;
             }
-            Some(EditDrag::Marquee { from, adding, .. }) => editor.drag = Some(EditDrag::Marquee { from, to: p, adding }),
-            Some(EditDrag::Scan { from, .. }) => editor.drag = Some(EditDrag::Scan { from, to: p }),
+            Some(EditDrag::Marquee { to, .. }) => *to = p,
+            Some(EditDrag::Scan { to, .. }) => *to = p,
             Some(EditDrag::Grip { grip, frame, from, before }) => {
+                let (grip, frame, from) = (*grip, *frame, *from);
                 // Square to the picture, the side taken rests on an edge.
                 let upright = one.is_some_and(|at| before.shapes[at].angle == 0.0);
                 let p = if upright && !free { editor.rest(p, (grip.0 != 0, grip.1 != 0), one) } else { p };
@@ -2029,6 +2074,7 @@ impl App {
                 }
             }
             Some(EditDrag::Rotate { centre, from, before }) => {
+                let (centre, from) = (*centre, *from);
                 let by = (p.1 - centre.1).atan2(p.0 - centre.0) - from;
                 if let Some(at) = one {
                     let mut shape = before.shapes[at].clone();
@@ -2042,19 +2088,21 @@ impl App {
                     editor.doc.shapes[at] = shape;
                 }
             }
-            Some(EditDrag::End { end, before, .. }) => {
-                editor.drag = Some(EditDrag::End { end, before, moved: true });
+            Some(EditDrag::End { end, moved, .. }) => {
+                let end = *end;
+                *moved = true;
                 if let Some(shape) = one.and_then(|at| editor.doc.shapes.get_mut(at)) {
                     shape.points[end] = if shift && shape.tool.is_line() { level(shape.points[1 - end], p) } else { p };
                 }
             }
-            Some(EditDrag::Bend { before, .. }) => {
-                editor.drag = Some(EditDrag::Bend { before, moved: true });
+            Some(EditDrag::Bend { moved, .. }) => {
+                *moved = true;
                 if let Some(shape) = one.and_then(|at| editor.doc.shapes.get_mut(at)) {
                     shape.bend_to(p, 4.0 / scale);
                 }
             }
             Some(EditDrag::Round { corner, .. }) => {
+                let corner = *corner;
                 if let Some(shape) = one.and_then(|at| editor.doc.shapes.get_mut(at)) {
                     let [l, t, r, b] = shape.frame();
                     let (cx, cy) = (if corner.0 < 0 { l } else { r }, if corner.1 < 0 { t } else { b });
@@ -2063,11 +2111,13 @@ impl App {
                 }
             }
             Some(EditDrag::Zoom { rim, .. }) => {
+                let rim = *rim;
                 if let Some(shape) = one.and_then(|at| editor.doc.shapes.get_mut(at)) {
                     shape.zoom_to(rim, p);
                 }
             }
             Some(EditDrag::Crop { from }) => {
+                let from = *from;
                 let p = if free { p } else { editor.rest(p, (true, true), None) };
                 let to = (p.0.clamp(0.0, w), p.1.clamp(0.0, h));
                 // Shift with no shape chosen: a square.
@@ -2096,11 +2146,13 @@ impl App {
                 editor.crop_draft = Some(draft);
             }
             Some(EditDrag::CropGrip { grip, start }) => {
+                let (grip, start) = (*grip, *start);
                 // The side or corner taken rests on an edge of the picture's.
                 let p = if free { p } else { editor.rest(p, (grip.0 != 0, grip.1 != 0), None) };
                 editor.pull_crop(grip, start, p, shift, middle);
             }
             Some(EditDrag::CropMove { from, start }) => {
+                let (from, start) = (*from, *start);
                 // Moved inside the picture, resting against its edges and
                 // middle when near them.
                 let [l, t, r, b] = start;
@@ -2110,14 +2162,15 @@ impl App {
                 editor.guides = guides;
                 editor.crop_draft = Some([moved[0] + gx, moved[1] + gy, moved[2] + gx, moved[3] + gy]);
             }
-            Some(EditDrag::Scrub { field, x: from, start, before, .. }) => {
+            Some(EditDrag::Scrub { field, x: from, start, before, moved }) => {
+                let (field, from, start) = (*field, *from, *start);
                 let step = editor.step(field);
                 let value = start + (x - from) as f32 * step * if shift { 10.0 } else { 1.0 };
                 editor.doc = before.clone();
                 editor.set_field(field, value);
-                editor.drag = Some(EditDrag::Scrub { field, x: from, start, before, moved: true });
+                *moved = true;
             }
-            Some(EditDrag::Pick { hue, .. }) => pick_color(editor, hue, (x as i32, y as i32)),
+            Some(EditDrag::Pick { hue, .. }) => pick_color(editor, *hue, (x as i32, y as i32)),
             Some(EditDrag::Pan { from, start }) => editor.pan = (start.0 + x as f32 - from.0, start.1 + y as f32 - from.1),
             Some(EditDrag::Caret) => {
                 if let Some(at) = editor.typing {
@@ -2145,6 +2198,7 @@ impl App {
                 } else {
                     None
                 };
+                let prev_hovered = editor.hovered;
                 editor.hovered = hovered;
                 let in_crop = editor.crop_draft.is_some_and(|[l, t, r, b]| [l, t, r, b] != editor.whole() && p.0 >= l && p.0 <= r && p.1 >= t && p.1 <= b);
                 let icon = match (over_stage && hit.is_none(), editor.tool) {
@@ -2167,10 +2221,20 @@ impl App {
                     (true, Tool::Text | Tool::Badge) => CursorIcon::Text,
                     (true, _) => CursorIcon::Crosshair,
                 };
+                let tip_here = editor.tips.iter().any(|(place, _)| inside(*place, (x as i32, y as i32)));
+                let need_draw = prev_hovered != hovered
+                    || editor.tool == Tool::Pipette
+                    || hit.is_some()
+                    || on_handle.is_some()
+                    || tip_here;
                 self.set_edit_cursor(icon);
-                return self.redraw();
+                if need_draw {
+                    self.redraw();
+                }
+                return;
             }
         }
+        editor.drag = drag;
         self.redraw();
     }
 
@@ -2576,7 +2640,7 @@ impl App {
         let line = Text::line_height(px);
         let small = (px * 5 / 6).max(11);
         let small_line = Text::line_height(small);
-        canvas.fill(0, 0, width, height, GRID_COLOR);
+        ui::fill_all(canvas.all(), GRID_COLOR);
         editor.hits.clear();
         editor.handles.clear();
         editor.tips.clear();
@@ -3875,10 +3939,29 @@ fn clear_outside(canvas: &mut Canvas, [x, y, w, h]: [i32; 4], shown: [i32; 4], o
 fn round_corners(canvas: &mut Canvas, at: [i32; 4], shown: [i32; 4], radius: f32) {
     let (hw, hh) = (at[2] as f32 / 2.0, at[3] as f32 / 2.0);
     let r = radius.min(hw).min(hh);
-    clear_outside(canvas, at, shown, |dx, dy| {
-        let (qx, qy) = (dx.abs() - hw + r, dy.abs() - hh + r);
-        qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
-    });
+    let ri = r.ceil() as i32 + 1;
+    let [x, y, w, h] = at;
+    let [sx0, sy0, sw, sh] = shown;
+    let (sx1, sy1) = (sx0 + sw, sy0 + sh);
+    // Only the 4 corner squares can ever have `keep < 1.0`.
+    let corners = [
+        [x, y, ri, ri],
+        [x + w - ri, y, ri, ri],
+        [x, y + h - ri, ri, ri],
+        [x + w - ri, y + h - ri, ri, ri],
+    ];
+    for [cx0, cy0, cw, ch] in corners {
+        let l = cx0.max(sx0);
+        let t = cy0.max(sy0);
+        let rb = (cx0 + cw).min(sx1);
+        let bb = (cy0 + ch).min(sy1);
+        if rb > l && bb > t {
+            clear_outside(canvas, at, [l, t, rb - l, bb - t], |dx, dy| {
+                let (qx, qy) = (dx.abs() - hw + r, dy.abs() - hh + r);
+                qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+            });
+        }
+    }
 }
 
 /// The name a copy is offered under: `-edit` after the name, then

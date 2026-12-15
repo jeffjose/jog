@@ -4,6 +4,43 @@ use super::*;
 
 impl App {
 
+    /// Cheaply checks whether `paint()` will repaint the entire window buffer,
+    /// so `draw()` only snapshots `buffer` into `self.presented` on frames that
+    /// actually benefit from incremental damage rects.
+    fn will_repaint_whole(&self, window: (u32, u32)) -> bool {
+        if self.overview.is_some()
+            || self.editor.is_some()
+            || self.compare.is_some()
+            || self.grid.is_some()
+            || self.grow.is_some()
+        {
+            return true;
+        }
+        let playing = self.video.as_ref().is_some_and(|video| video.showing);
+        if playing {
+            if self.video_window_shown() {
+                return false;
+            }
+            if self.back_shown().is_some() {
+                return true;
+            }
+            let showing = self.video.as_ref().map(|video| video.id);
+            let kept = self.video_kept.get() == Some((window, showing)) && self.video_copy.len() == window.0 as usize * window.1 as usize;
+            if !kept {
+                return true;
+            }
+            return self.player.as_ref().is_some_and(|player| player.frame_waiting());
+        }
+        let Some(frame) = self.source() else { return true };
+        let layout = self.layout_of(frame.native);
+        let settled = self.settle_at.is_none() || frame.pixels.len() <= SMOOTH_ALWAYS;
+        let magnified = layout.width >= frame.width * SHOW_PIXELS_AT;
+        let smooth = self.antialias && settled && !magnified;
+        let picture = if frame.animation.is_some() { self.picture } else { 0 };
+        let key = SceneKey { frame, picture, layout, smooth, window };
+        !self.scene_live || !self.scene_key.as_ref().is_some_and(|current| current.matches(&key))
+    }
+
     pub(super) fn draw(&mut self) {
         // While the first image is the window's background and the
         // window manager has not yet put the window up, a frame handed
@@ -26,6 +63,20 @@ impl App {
                 if let Ok(mut buffer) = surface.buffer_mut() {
                     let started = Instant::now();
                     let waited = started.duration_since(entered);
+                    // When the previous frame was a full repaint, we skipped
+                    // copying it into `self.presented` on the critical path.
+                    // If this frame is an incremental overlay update over the
+                    // same buffer (`age == 1`), snapshot the previous frame
+                    // from `buffer` now before painting so `ui::changed` still
+                    // emits minimal damage rectangles.
+                    let snap = if !self.presented_valid && ours && buffer.age() == 1 && !self.will_repaint_whole((size.width, size.height)) {
+                        ui::copy_all(&mut self.presented, &buffer);
+                        self.presented_valid = true;
+                        started.elapsed()
+                    } else {
+                        Duration::ZERO
+                    };
+                    let paint_started = Instant::now();
                     // Over a video, what was drawn last time is known, and
                     // only that need be gone over again, in this buffer
                     // when it is the one shown last.
@@ -37,10 +88,13 @@ impl App {
                     }
                     self.draw_loupe(&mut buffer, (size.width, size.height));
                     let only = self.video_layer.changed.take();
+                    // Always consume `repainted` unconditionally so a full repaint
+                    // never leaks into the next frame when `presented_valid` is false.
+                    let repainted = self.repainted.take();
                     // Whether the window still shows what was last handed
                     // it, and so only what differs need be told of; not
                     // when the whole picture was just painted afresh.
-                    let kept = ours && buffer.age() == 1 && self.presented_valid && self.presented.len() == buffer.len() && !self.repainted.take();
+                    let kept = ours && buffer.age() == 1 && self.presented_valid && self.presented.len() == buffer.len() && !repainted;
                     // Something is still on its way somewhere: draw again soon.
                     let moving = self.animating.take();
                     if moving {
@@ -51,19 +105,22 @@ impl App {
                         });
                         self.anim_due = Some((started + every).max(Instant::now() + Duration::from_millis(1)));
                     }
-                    let painted = started.elapsed();
+                    let painted = paint_started.elapsed();
                     // The display is handed only what has changed: taking
                     // the whole of a large window is what takes it longest,
                     // several times as long as drawing the frame did.
+                    // On a full repaint (`!kept`), defer populating
+                    // `self.presented` until an incremental frame needs it:
+                    // rapid stepping, zooming, grid scrolling, and video
+                    // playback never waste a 15-33 MB copy before `present()`.
                     let parts = match kept {
                         true => Some(ui::changed(&buffer, &mut self.presented, size.width as usize, only.as_deref())),
                         false => {
-                            ui::copy_all(&mut self.presented, &buffer);
-                            self.presented_valid = true;
+                            self.presented_valid = false;
                             None
                         }
                     };
-                    let told = started.elapsed().saturating_sub(painted);
+                    let told = snap + paint_started.elapsed().saturating_sub(painted);
                     window.pre_present_notify();
                     let presenting = Instant::now();
                     let share = match &parts {
@@ -210,8 +267,8 @@ impl App {
         // meanwhile, its cell showing the still picture.
         let pip = pip.filter(|place| !self.covers_pip(*place));
         let full = (playing && !stepped_back).then_some([left, 0, stage_w as i32, stage_h as i32]);
-        // Over the workspaces or in Edit, nothing of a video is shown.
-        let elsewhere = self.overview.is_some() || self.editor.is_some();
+        // Over the workspaces, in Edit, or in Compare, nothing of a video is shown.
+        let elsewhere = self.overview.is_some() || self.editor.is_some() || self.compare.is_some();
         self.show_video_windows(full.or(pip).filter(|_| !elsewhere));
         // The overview of workspaces takes the whole window.
         if self.overview.is_some() {
@@ -219,8 +276,8 @@ impl App {
             ui::fill_all(pixels, GRID_COLOR);
             return self.draw_overlays(&mut Canvas::new(pixels, window.0, window.1));
         }
-        // So does Edit: the picture with its marks, and the tools.
-        if self.editor.is_some() {
+        // So do Edit and Compare: skip painting the hidden viewer/grid behind them.
+        if self.editor.is_some() || self.compare.is_some() {
             self.scene_live = false;
             return self.draw_overlays(&mut Canvas::new(pixels, window.0, window.1));
         }
@@ -380,9 +437,12 @@ impl App {
                 // A picture shown at the size it was made, which most are,
                 // is copied straight into the window: scaling it would be
                 // a copy anyway, and a copy kept to copy from is only the
-                // same copy twice over. A scaled picture is kept, so that
-                // a frame drawn over it again does not scale it again.
-                let direct = (key.frame.width, key.frame.height) == (layout.width, layout.height);
+                // same copy twice over. Rough zoom/pan frames are also drawn
+                // straight into the window (they are immediately replaced by
+                // the next drag/wheel step or the smooth settle frame). A
+                // settled smooth scaled picture is kept so overlays over it
+                // do not scale it again.
+                let direct = (key.frame.width, key.frame.height) == (layout.width, layout.height) || (!same && !smooth);
                 let background = self.options.background;
                 let started = Instant::now();
                 if direct {
@@ -403,7 +463,7 @@ impl App {
                     }
                     let (from, to) = ((key.frame.width, key.frame.height), (layout.width, layout.height));
                     self.perf.scaled = Some(Scaled { took, smooth, from, to });
-                    self.scene_key = Some(key);
+                    self.scene_key = if !direct || (key.frame.width, key.frame.height) == (layout.width, layout.height) { Some(key) } else { None };
                     self.repainted.set(true);
                 }
                 if !direct {
@@ -429,8 +489,8 @@ impl App {
         self.tend_story();
         self.tend_trailer();
         self.tend_wall();
-        // The grid replaces the image and everything describing it.
-        let viewing = self.grid.is_none() && self.overview.is_none() && self.editor.is_none();
+        // The grid, overview, editor, and compare replace the image and its chrome.
+        let viewing = self.grid.is_none() && self.overview.is_none() && self.editor.is_none() && self.compare.is_none();
         // The graphs of the picture's colors are counted from it as it is
         // on the screen, before anything is drawn over it: only the part of
         // it in view, which zoomed in is the part looked at.
@@ -447,7 +507,7 @@ impl App {
             let (x1, y1) = ((x + w).min(width), (y + h).min(height));
             let rect = [x0 as usize, y0 as usize, (x1 - x0).max(0) as usize, (y1 - y0).max(0) as usize];
             let counting = Instant::now();
-            self.scope_counts.count(canvas.all(), width as usize, rect, self.scopes);
+            self.scope_counts.count(canvas.pixels(), width as usize, rect, self.scopes);
             graph_cost = counting.elapsed();
         }
         let strip = (viewing && self.strip_visible()).then(|| Strip::for_height(height as u32)).filter(Strip::has_room);
@@ -778,7 +838,7 @@ impl App {
         } else {
             Vec::new()
         };
-        let footer: Vec<String> = self.grid_footer().into_iter().collect();
+        let footer: Vec<String> = if self.compare.is_some() { Vec::new() } else { self.grid_footer().into_iter().collect() };
         let mut actions = Vec::new();
         if viewing && self.show_actions {
             let defined = self.options.actions.iter().enumerate();
@@ -816,9 +876,11 @@ impl App {
         if self.editor.is_some() {
             self.draw_editor(canvas, &mut text, px);
         }
-        self.draw_overview(canvas, &mut text, px);
-        self.draw_grid_labels(canvas, &mut text, px);
-        self.draw_grid_footer(canvas, &mut text, &footer, px);
+        if self.compare.is_none() {
+            self.draw_overview(canvas, &mut text, px);
+            self.draw_grid_labels(canvas, &mut text, px);
+            self.draw_grid_footer(canvas, &mut text, &footer, px);
+        }
         // What sits on the left moves over to make room for the file list.
         let left = margin + panel.as_ref().filter(|_| !self.list_right).map_or(0, |panel| panel.width);
         // What sits on the right moves over likewise when the list is there.
@@ -845,16 +907,17 @@ impl App {
             let (across, down) = (panel.width, canvas.height);
             let mut sheet = canvas.copy(panel.left, 0, across, down);
             if sheet.len() == (across * down) as usize {
-                // How opaque each pixel is, kept as the list is drawn and
-                // laid back with it: over a video the player draws on the
-                // GPU that is what is handed over, and without it the list
-                // went over as nothing at all.
-                let mut alpha: Vec<u8> = sheet.iter().map(|pixel| (pixel >> 24) as u8).collect();
-                self.draw_list(&mut Canvas::new(&mut sheet, across as u32, down as u32).keeping_alpha(&mut alpha), &mut text, panel);
-                for (pixel, a) in sheet.iter_mut().zip(&alpha) {
-                    *pixel = *pixel & 0xFFFFFF | u32::from(*a) << 24;
+                if canvas.has_alpha() {
+                    let mut alpha: Vec<u8> = sheet.iter().map(|pixel| (pixel >> 24) as u8).collect();
+                    self.draw_list(&mut Canvas::new(&mut sheet, across as u32, down as u32).keeping_alpha(&mut alpha), &mut text, panel);
+                    for (pixel, a) in sheet.iter_mut().zip(&alpha) {
+                        *pixel = *pixel & 0xFFFFFF | u32::from(*a) << 24;
+                    }
+                    canvas.dissolve(panel.left, 0, across, down, &sheet, 256);
+                } else {
+                    self.draw_list(&mut Canvas::new(&mut sheet, across as u32, down as u32), &mut text, panel);
+                    canvas.paste(panel.left, 0, across, down, &sheet);
                 }
-                canvas.dissolve(panel.left, 0, across, down, &sheet, 256);
             }
         }
         let (below, choices) = rich_block(canvas, &mut text, &top_left, px, (left, margin));
@@ -1079,9 +1142,8 @@ impl App {
         if self.help {
             // Drawn once for what is typed in it, and laid in after: its
             // words take longer than a 4K frame can spare.
-            let key = (self.help_search.clone(), canvas.width, canvas.height);
             let radius = px as i32;
-            match self.help_kept.as_ref().filter(|kept| kept.0 == key) {
+            match self.help_kept.as_ref().filter(|kept| kept.0.0 == self.help_search && kept.0.1 == canvas.width && kept.0.2 == canvas.height) {
                 Some((_, [x, y, w, h], inside)) => {
                     // The straight middle laid in whole; the curved top and
                     // bottom drawn over the video as it is now.
@@ -1095,7 +1157,7 @@ impl App {
                 None => {
                     let [x, y, w, h] = draw_help(canvas, &mut text, px, &self.help_search);
                     let inside = canvas.copy(x, y + radius, w, h - 2 * radius);
-                    self.help_kept = Some((key, [x, y, w, h], inside));
+                    self.help_kept = Some(((self.help_search.clone(), canvas.width, canvas.height), [x, y, w, h], inside));
                 }
             }
         }
@@ -1162,15 +1224,21 @@ impl App {
             let live = self.pip_live.is_some() && self.pip && self.pip_in_cell && pos == self.pos;
             !trailer && !live
         };
-        let blits: Vec<(&Frame, [i32; 4])> = shown
+        // Reuse cached cell-sized thumbnails so cursor-ring glides, mouse hover,
+        // and grid scrolling hit `canvas.images`'s exact memcpy path instead of
+        // re-running CatmullRom `shrink()` on all 24-48 tiles every frame.
+        let sized: Vec<(Arc<Frame>, [i32; 4])> = shown
             .iter()
             .filter(|(pos, id, thumb)| thumb.is_some() && plain(*pos, *id))
-            .map(|(pos, _, thumb)| {
-                let thumb = thumb.as_deref().expect("filtered to the thumbnails there are");
+            .map(|(pos, id, thumb)| {
+                let thumb = thumb.as_ref().expect("filtered to the thumbnails there are");
                 let area = self.grid_area(&layout, *pos, canvas.height as u32);
-                (thumb, Self::grid_picture(area, (thumb.width, thumb.height), false))
+                let place = Self::grid_picture(area, (thumb.width, thumb.height), false);
+                let fitted = self.strip_thumb(*id, thumb, (place[2].max(1) as u32, place[3].max(1) as u32));
+                (fitted, place)
             })
             .collect();
+        let blits: Vec<(&Frame, [i32; 4])> = sized.iter().map(|(frame, place)| (frame.as_ref(), *place)).collect();
         canvas.images(&blits);
 
         let mut cursor_place = None;
@@ -1305,10 +1373,12 @@ impl App {
         }
         let layout = self.grid_layout((canvas.width as u32, canvas.height as u32));
         let line = Text::line_height(px);
-        for pos in self.grid_shown(&layout) {
+        let positions: Vec<usize> = self.grid_shown(&layout).collect();
+        let thumbs = self.loader.thumbs_batch(positions.iter().map(|&pos| self.list[pos]));
+        for (pos, thumb) in positions.into_iter().zip(thumbs) {
             let id = self.list[pos];
             let area = self.grid_area(&layout, pos, canvas.height as u32);
-            let size = self.loader.thumb(id).map(|thumb| (thumb.width, thumb.height));
+            let size = thumb.map(|thumb| (thumb.width, thumb.height));
             let [x, y, w, h] = size.map_or(area, |size| Self::grid_picture(area, size, false));
             // A dot in the corner of a video not watched yet.
             let new = self.new_level(id);
@@ -1821,19 +1891,25 @@ impl App {
         let small = (px * 3 / 4).max(10);
         let reach = i64::from(canvas.width / 2 / strip.pitch() + 1);
         let (top, pad) = (strip.top + strip.pad, (small as i32 / 4).max(2));
-        for offset in -reach..=reach {
-            let pos = self.strip_center() + offset;
-            if !(0..self.list.len() as i64).contains(&pos) {
-                continue;
-            }
-            let id = self.list[pos as usize];
+        let center = self.strip_center();
+        let len = self.list.len() as i64;
+        let positions: Vec<usize> = (-reach..=reach)
+            .map(|offset| center + offset)
+            .filter(|pos| (0..len).contains(pos))
+            .map(|pos| pos as usize)
+            .collect();
+        let thumbs = self.loader.thumbs_batch(positions.iter().map(|&pos| self.list[pos]));
+        for (pos, thumb) in positions.into_iter().zip(thumbs) {
+            let id = self.list[pos];
+            let fitted = thumb.as_ref().map_or((strip.cell_w as u32, strip.cell_h as u32), |thumb| {
+                fit_size((thumb.width, thumb.height), (strip.cell_w as u32, strip.cell_h as u32), false)
+            });
+            let (across, down) = (fitted.0 as i32, fitted.1 as i32);
             // A dot in the corner of a video not watched yet.
             let new = self.new_level(id);
             if new > 0.0 {
                 let (dot, inset) = ((small as i32 / 2).max(5), (small as i32 / 3).max(3));
-                let left = self.strip_left(strip, pos as usize, canvas.width) + (strip.cell_w - self.loader.thumb(id).map_or(strip.cell_w, |thumb| {
-                    fit_size((thumb.width, thumb.height), (strip.cell_w as u32, strip.cell_h as u32), false).0 as i32
-                })) / 2;
+                let left = self.strip_left(strip, pos, canvas.width) + (strip.cell_w - across) / 2;
                 canvas.round_fill(left + inset - 1, top + inset - 1, dot + 2, dot + 2, dot / 2 + 1, 0x000000, (150.0 * new) as u32);
                 canvas.round_fill(left + inset, top + inset, dot, dot, dot / 2, accent_soft(), (256.0 * new) as u32);
             }
@@ -1841,10 +1917,8 @@ impl App {
             // a tick or a cross on a filled circle, as in the grid.
             if let Some(verdict) = self.verdict(id) {
                 let (icon, color) = if verdict == Verdict::Kept { (commands::icons::CHECK_FILLED, KEPT_COLOR) } else { (commands::icons::X_FILLED, DANGER_COLOR) };
-                let across = self.loader.thumb(id).map_or(strip.cell_w, |thumb| fit_size((thumb.width, thumb.height), (strip.cell_w as u32, strip.cell_h as u32), false).0 as i32);
-                let down = self.loader.thumb(id).map_or(strip.cell_h, |thumb| fit_size((thumb.width, thumb.height), (strip.cell_w as u32, strip.cell_h as u32), false).1 as i32);
                 let (side, inset) = (text.width(icon, px), (small as i32 / 3).max(3));
-                let left = self.strip_left(strip, pos as usize, canvas.width) + (strip.cell_w + across) / 2 - side - inset;
+                let left = self.strip_left(strip, pos, canvas.width) + (strip.cell_w + across) / 2 - side - inset;
                 let badge_top = top + (strip.cell_h - down) / 2 + inset;
                 // Dark behind it, so that the tick reads on any picture.
                 canvas.round_fill(left + side / 8, badge_top + side / 8, side - side / 4, side - side / 4, side / 2, 0x000000, 256);
@@ -1853,12 +1927,8 @@ impl App {
             self.want_duration(id);
             let Some(length) = self.durations.get(&id).copied().flatten().map(clock) else { continue };
             // The corner of the picture, which may be narrower than its cell.
-            let left = self.strip_left(strip, pos as usize, canvas.width);
-            let size = self.loader.thumb(id).map_or((strip.cell_w as u32, strip.cell_h as u32), |thumb| {
-                fit_size((thumb.width, thumb.height), (strip.cell_w as u32, strip.cell_h as u32), false)
-            });
-            let (w, h) = (size.0 as i32, size.1 as i32);
-            let (right, bottom) = (left + (strip.cell_w + w) / 2, top + (strip.cell_h + h) / 2);
+            let left = self.strip_left(strip, pos, canvas.width);
+            let (right, bottom) = (left + (strip.cell_w + across) / 2, top + (strip.cell_h + down) / 2);
             let (badge_w, badge_h) = (text.width(&length, small) + 2 * pad, Text::line_height(small));
             let (badge_x, badge_y) = (right - badge_w - pad, bottom - badge_h - pad);
             canvas.round_fill(badge_x, badge_y, badge_w, badge_h, pad, 0x000000, 190);
@@ -2542,14 +2612,25 @@ pub(super) fn clipped(text: &mut Text, line: &str, width: i32, px: u32) -> Strin
     if text.width(line, px) <= width {
         return line.to_string();
     }
-    let mut kept: Vec<char> = line.chars().collect();
-    loop {
-        kept.pop();
-        let shorter: String = kept.iter().chain(&['\u{2026}']).collect();
-        if kept.is_empty() || text.width(&shorter, px) <= width {
-            return shorter;
+    let ellipsis = text.char_advance('\u{2026}', px);
+    let mut sum = 0.0f32;
+    let mut keep_bytes = 0usize;
+    for (idx, c) in line.char_indices() {
+        let next = sum + text.char_advance(c, px);
+        if (next + ellipsis).ceil() as i32 > width {
+            break;
         }
+        sum = next;
+        keep_bytes = idx + c.len_utf8();
     }
+    // Original loop always dropped at least 1 char once `text.width(line, px) > width`.
+    if keep_bytes == line.len() {
+        keep_bytes = line.char_indices().next_back().map_or(0, |(idx, _)| idx);
+    }
+    let mut out = String::with_capacity(keep_bytes + 3);
+    out.push_str(&line[..keep_bytes]);
+    out.push('\u{2026}');
+    out
 }
 
 /// How wide a panel down the side is: the file list and the inspector
@@ -2648,13 +2729,12 @@ pub(super) fn draw_run(canvas: &mut Canvas, text: &mut Text, x: i32, y: i32, px:
         return (text.width_strong(words, px), None);
     }
     if let Some(words) = run.strip_prefix(LINK) {
-        text.draw(canvas, x, y, px, color, words);
-        let width = text.width(words, px);
+        let width = text.draw_measuring(canvas, x, y, px, color, words);
         return (width, Some([x, y, width, Text::line_height(px)]));
     }
     let Some(name) = run.strip_prefix([BADGE, CHOICE, CHOSEN]) else {
-        text.draw(canvas, x, y, px, color, run);
-        return (text.width(run, px), None);
+        let width = text.draw_measuring(canvas, x, y, px, color, run);
+        return (width, None);
     };
     let small = (px * 4 / 5).max(10);
     let (pad, line) = (px as i32 / 2, Text::line_height(px));

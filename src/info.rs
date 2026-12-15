@@ -326,12 +326,14 @@ pub fn print(paths: &[PathBuf], asked: &Asked) -> bool {
     };
     let has_videos = paths.iter().any(|path| files::is_video(path));
     let mut cache = if has_videos { Cache::load() } else { Cache { known: HashMap::new(), changed: false } };
-    let found: Vec<Result<Facts, String>> = paths.par_iter().map(|path| facts(path, &cache)).collect();
-    let mut read = Vec::new();
-    for (path, facts) in paths.iter().zip(found) {
-        match facts {
-            Ok(facts) => {
-                cache.keep(path, &facts);
+    let found: Vec<Result<(Facts, bool), String>> = paths.par_iter().map(|path| facts(path, &cache)).collect();
+    let mut read = Vec::with_capacity(paths.len());
+    for (path, result) in paths.iter().zip(found) {
+        match result {
+            Ok((facts, from_cache)) => {
+                if !from_cache {
+                    cache.keep(path, &facts);
+                }
                 read.push((crate::remote::shown(path), facts));
             }
             Err(error) => eprintln!("{}: {error}", crate::remote::shown(path)),
@@ -343,13 +345,32 @@ pub fn print(paths: &[PathBuf], asked: &Asked) -> bool {
     read.retain(|(name, facts)| tests.iter().all(|test| test.passes(name, facts)));
     if let Some(key) = sort {
         // Numbers largest first, words from A; what has none, last.
-        read.sort_by(|(a_name, a), (b_name, b)| match (key.of(a_name, a), key.of(b_name, b)) {
-            (Some(Cell::Number(a)), Some(Cell::Number(b))) => b.total_cmp(&a),
-            (Some(Cell::Words(a)), Some(Cell::Words(b))) => a.to_lowercase().cmp(&b.to_lowercase()),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
+        // Precompute sort keys once instead of O(N log N) string allocations.
+        #[derive(PartialEq)]
+        enum SortKey {
+            Num(f64),
+            Words(String),
+            None,
+        }
+        let mut keyed: Vec<(SortKey, (String, Facts))> = read
+            .into_iter()
+            .map(|item| {
+                let k = match key.of(&item.0, &item.1) {
+                    Some(Cell::Number(n)) => SortKey::Num(n),
+                    Some(Cell::Words(s)) => SortKey::Words(s.to_lowercase()),
+                    None => SortKey::None,
+                };
+                (k, item)
+            })
+            .collect();
+        keyed.sort_by(|(a, _), (b, _)| match (a, b) {
+            (SortKey::Num(a), SortKey::Num(b)) => b.total_cmp(a),
+            (SortKey::Words(a), SortKey::Words(b)) => a.cmp(b),
+            (SortKey::Num(_) | SortKey::Words(_), SortKey::None) => std::cmp::Ordering::Less,
+            (SortKey::None, SortKey::Num(_) | SortKey::Words(_)) => std::cmp::Ordering::Greater,
             _ => std::cmp::Ordering::Equal,
         });
+        read = keyed.into_iter().map(|(_, item)| item).collect();
         if asked.reverse {
             read.reverse();
         }
@@ -374,6 +395,18 @@ pub fn print(paths: &[PathBuf], asked: &Asked) -> bool {
 
 /// A name cut in the middle to at most `NAME_AT_MOST` characters.
 fn shortened(name: &str) -> String {
+    if name.len() <= NAME_AT_MOST {
+        return name.to_string();
+    }
+    if name.is_ascii() {
+        let tail = NAME_AT_MOST * 3 / 5;
+        let head = NAME_AT_MOST - tail - 1;
+        let mut out = String::with_capacity(head + 3 + tail);
+        out.push_str(&name[..head]);
+        out.push('…');
+        out.push_str(&name[name.len() - tail..]);
+        return out;
+    }
     let chars: Vec<char> = name.chars().collect();
     if chars.len() <= NAME_AT_MOST {
         return name.to_string();
@@ -386,28 +419,51 @@ fn shortened(name: &str) -> String {
 /// The table's lines: a heading, then a line for each file, the name
 /// first. A column no file has anything in is left out.
 fn table(rows: &[(String, Facts)], dim: bool) -> Vec<String> {
-    let width = |text: &str| text.chars().count();
+    let width = |text: &str| if text.is_ascii() { text.len() } else { text.chars().count() };
     let names: Vec<String> = rows.iter().map(|(name, _)| shortened(name)).collect();
-    let cells: Vec<Vec<String>> = rows.iter().map(|(_, facts)| COLUMNS.iter().map(|column| (column.cell)(facts)).collect()).collect();
+    let cells: Vec<[String; 10]> = rows.iter().map(|(_, facts)| std::array::from_fn(|i| (COLUMNS[i].cell)(facts))).collect();
     let used: Vec<usize> = (0..COLUMNS.len()).filter(|&at| cells.iter().any(|row| !row[at].is_empty())).collect();
     let widths: Vec<usize> = used.iter().map(|&at| cells.iter().map(|row| width(&row[at])).max().unwrap_or(0).max(width(COLUMNS[at].heading))).collect();
     let name_width = names.iter().map(|name| width(name)).max().unwrap_or(0).max(width("Name"));
+    let row_cap = name_width + 2 + widths.iter().map(|w| w + 2).sum::<usize>();
+    let push_spaces = |out: &mut String, n: usize| {
+        const SPACES: &str = "                                                                ";
+        let mut left = n;
+        while left > 0 {
+            let take = left.min(SPACES.len());
+            out.push_str(&SPACES[..take]);
+            left -= take;
+        }
+    };
     let line = |texts: &[&str], name: &str| {
-        let mut out = format!("{name}{}  ", " ".repeat(name_width - width(name)));
-        for ((&at, &w), text) in used.iter().zip(&widths).zip(texts) {
-            let pad = " ".repeat(w - width(text));
-            match COLUMNS[at].right {
-                true => out.push_str(&format!("{pad}{text}  ")),
-                false => out.push_str(&format!("{text}{pad}  ")),
+        let mut out = String::with_capacity(row_cap);
+        out.push_str(name);
+        push_spaces(&mut out, name_width - width(name) + 2);
+        for ((&at, &w), &text) in used.iter().zip(&widths).zip(texts) {
+            let pad = w - width(text);
+            if COLUMNS[at].right {
+                push_spaces(&mut out, pad);
+                out.push_str(text);
+                out.push_str("  ");
+            } else {
+                out.push_str(text);
+                push_spaces(&mut out, pad + 2);
             }
         }
-        out.trim_end().to_string()
+        let trimmed = out.trim_end().len();
+        out.truncate(trimmed);
+        out
     };
     let headings: Vec<&str> = used.iter().map(|&at| COLUMNS[at].heading).collect();
     let heading = line(&headings, "Name");
-    let mut lines = vec![if dim { format!("\x1b[2m{heading}\x1b[0m") } else { heading }];
+    let mut lines = Vec::with_capacity(rows.len() + 1);
+    lines.push(if dim { format!("\x1b[2m{heading}\x1b[0m") } else { heading });
+    let mut texts = Vec::with_capacity(used.len());
     for (name, row) in names.iter().zip(&cells) {
-        let texts: Vec<&str> = used.iter().map(|&at| row[at].as_str()).collect();
+        texts.clear();
+        for &at in &used {
+            texts.push(row[at].as_str());
+        }
         lines.push(line(&texts, name));
     }
     lines
@@ -486,20 +542,20 @@ impl Cache {
     }
 }
 
-fn facts(path: &Path, cache: &Cache) -> Result<Facts, String> {
+fn facts(path: &Path, cache: &Cache) -> Result<(Facts, bool), String> {
     if files::is_video(path) {
         if let Some(facts) = cache.get(path) {
-            return Ok(facts);
+            return Ok((facts, true));
         }
     }
     // A file on another machine, worked out over there when jog is: only
     // the facts cross the network.
     if let Some(json) = crate::serve::facts(path) {
         if let Ok(value) = serde_json::from_str::<Value>(&json) {
-            return Ok(Facts::from_json(&value));
+            return Ok((Facts::from_json(&value), false));
         }
     }
-    found(path)
+    found(path).map(|f| (f, false))
 }
 
 fn found(path: &Path) -> Result<Facts, String> {
@@ -532,7 +588,7 @@ fn video(path: &Path) -> Result<Facts, String> {
         return Err(said.lines().last().unwrap_or("not a video ffprobe can read").to_string());
     }
     let probe: Value = serde_json::from_slice(&output.stdout).map_err(|error| error.to_string())?;
-    let streams = probe["streams"].as_array().cloned().unwrap_or_default();
+    let streams: &[Value] = probe["streams"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     // The picture, not a cover image stored with it.
     let picture = streams.iter().find(|stream| stream["codec_type"] == "video" && stream["disposition"]["attached_pic"] != 1);
     let sound = streams.iter().find(|stream| stream["codec_type"] == "audio");

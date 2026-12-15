@@ -637,18 +637,27 @@ fn perform(shared: &Shared, job: (Job, bool), work: Work, spec: Spec, keep: bool
             // directly on the worker thread without contending on `decode_pool`.
             let (sw, sh) = source.image.dimensions();
             let small_thumb = matches!(job.0, Job::Thumb(_)) && (sw as usize * sh as usize) <= 1_000_000;
-            let frame = if small_thumb {
-                decode::finish(&source, spec)
+            // Only keep `source` when the caller asked for it AND the finished
+            // frame will be scaled down from a native still image. Otherwise
+            // pass `source` by value so its full-res RGB buffer is freed as
+            // early as possible, reducing peak memory under parallel prefetch.
+            let may_keep = keep && spec.target.is_some() && source.animation.is_none() && source.is_native();
+            if may_keep {
+                let frame = if small_thumb {
+                    decode::finish(&source, spec)
+                } else {
+                    on_pool(shared, job, || decode::finish(&source, spec))
+                };
+                let scaled = frame.as_ref().is_ok_and(|frame| !frame.is_native());
+                (frame, scaled.then(|| Arc::new(source)), read, sniffed)
             } else {
-                on_pool(shared, job, || decode::finish(&source, spec))
-            };
-            // The file is kept when the frame is not its pixels as they
-            // are, and so zooming in would want them. An animation is
-            // never wanted at full resolution, and would take much more
-            // room than a still.
-            let scaled = frame.as_ref().is_ok_and(|frame| !frame.is_native());
-            let worth_keeping = keep && scaled && source.animation.is_none() && source.is_native();
-            (frame, worth_keeping.then(|| Arc::new(source)), read, sniffed)
+                let frame = if small_thumb {
+                    decode::finish_owned(source, spec)
+                } else {
+                    on_pool(shared, job, || decode::finish_owned(source, spec))
+                };
+                (frame, None, read, sniffed)
+            }
         }
         Work::FromSource(source) => {
             let sniffed = (source.format, source.ultra_hdr);

@@ -94,13 +94,12 @@ impl App {
                 }
             }
         }
-        all.sort_by(|a, b| a.0.cmp(&b.0));
-        // Those run lately come first, the latest first.
+        // Those run lately come first, the latest first; Debug commands after the rest unless run lately; ties alphabetically.
         let recent = self.recent_labels().to_vec();
         let lately = |label: &str| recent.iter().position(|had| had == label).unwrap_or(usize::MAX);
-        all.sort_by_key(|entry| lately(&entry.0));
-        // The Debug commands after the rest, unless run lately.
-        all.sort_by_key(|entry| (lately(&entry.0), entry.0.starts_with("Debug:")));
+        all.sort_by(|a, b| {
+            (lately(&a.0), a.0.starts_with("Debug:"), a.0.as_str()).cmp(&(lately(&b.0), b.0.starts_with("Debug:"), b.0.as_str()))
+        });
         let query = Query::parse(typed);
         if query.is_empty() {
             return all;
@@ -110,7 +109,7 @@ impl App {
             all.iter().filter_map(|entry| Some((score(&entry.0, loose)?, entry.clone()))).collect()
         };
         let mut scored = pass(false);
-        if scored.is_empty() {
+        if scored.is_empty() && query.has_fuzzy() {
             scored = pass(true);
         }
         // Those run lately that match come first, the latest first; then
@@ -575,7 +574,8 @@ impl App {
             *memo.borrow_mut() = Some((folder.to_path_buf(), said.clone()));
             said
         };
-        let facts = Facts { name: &name, video: files::is_video(path), marked: self.marks.contains(&id), seen, verdict: self.verdict(id), folder: Some(&within), size };
+        let verdict = if query.wants_verdict() { self.verdict(id) } else { None };
+        let facts = Facts { name: &name, video: files::is_video(path), marked: self.marks.contains(&id), seen, verdict, folder: Some(&within), size };
         query.score(&facts, loose)
     }
 
@@ -695,7 +695,7 @@ impl App {
             everything.iter().filter_map(|&id| Some((id, self.score(&query, id, loose)?))).collect()
         };
         let mut scored = pass(false);
-        if scored.is_empty() {
+        if scored.is_empty() && query.has_fuzzy() {
             scored = pass(true);
         }
         scored.sort_by_key(|(_, score)| -score);

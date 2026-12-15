@@ -1027,6 +1027,7 @@ dependencies = [
  "kamadak-exif",
  "libc",
  "libloading 0.9.0",
+ "libwebp-sys",
  "memchr",
  "miniz_oxide 0.8.9",
  "mozjpeg",

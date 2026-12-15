@@ -4,7 +4,14 @@
 //! is caught and its cause named without anyone watching for it. A run
 //! that goes smoothly prints nothing. `--no-hitches` turns it off.
 
+use std::sync::OnceLock;
+
 use super::*;
+
+fn frame_stats_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("JOG_FRAMESTATS").is_some())
+}
 
 /// A frame this much longer than the video's own is a hitch: one frame
 /// missed shows as twice as long.
@@ -169,11 +176,13 @@ impl Hitches {
             return None;
         }
         self.settling = None;
-        self.stats.gaps.push(wall * 1000.0);
-        self.stats.expected += wall / period.as_secs_f64();
-        if let Some((late, lost)) = before_drops {
-            self.stats.dropped.0 += (drops.0 - late).max(0.0);
-            self.stats.dropped.1 += (drops.1 - lost).max(0.0);
+        if frame_stats_on() {
+            self.stats.gaps.push(wall * 1000.0);
+            self.stats.expected += wall / period.as_secs_f64();
+            if let Some((late, lost)) = before_drops {
+                self.stats.dropped.0 += (drops.0 - late).max(0.0);
+                self.stats.dropped.1 += (drops.1 - lost).max(0.0);
+            }
         }
         let late = gap > period.mul_f64(LATE).max(LEAST);
         (late || dropped > 0.0).then_some((late.then_some((gap, period)), dropped, busiest))
@@ -205,7 +214,7 @@ impl Hitches {
     /// The line on quitting, when there was more than one.
     pub(super) fn summary(&mut self) {
         self.flush(None);
-        if std::env::var_os("JOG_FRAMESTATS").is_some() {
+        if frame_stats_on() {
             eprintln!("{}", self.stats.line());
         }
         if self.total < 2 {
@@ -409,6 +418,10 @@ impl App {
             return;
         }
         let took = began.elapsed();
+        let is_busiest = self.hitches.busiest.as_ref().is_none_or(|(most, _)| took > *most);
+        if !is_busiest && took < STALL {
+            return;
+        }
         let playing = self.video_playing();
         let what = self.hitches.on_what(began, what);
         if let Some(mut stall) = self.hitches.turn(took, &what, playing) {
@@ -435,8 +448,10 @@ impl App {
         let count = |property| player.number(property).unwrap_or(0.0);
         let drops = (count("frame-drop-count"), count("vo-drop-frame-count"));
         let now = Instant::now();
-        self.hitches.stats.draws.push((drawing + overlays).as_secs_f64() * 1000.0);
-        self.hitches.stats.taken += 1;
+        if frame_stats_on() {
+            self.hitches.stats.draws.push((drawing + overlays).as_secs_f64() * 1000.0);
+            self.hitches.stats.taken += 1;
+        }
         let Some((gap, dropped, busiest)) = self.hitches.frame(now, pos, Duration::from_secs_f64(1.0 / fps), drops) else {
             // Decoding frames before a pause, while the video plays on,
             // takes from it: it should have stopped when playing began.

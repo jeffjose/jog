@@ -6,6 +6,9 @@ impl App {
 
     /// What a triage has decided about a file, as far as is remembered.
     pub(super) fn verdict(&self, id: usize) -> Option<Verdict> {
+        if self.triage.borrow_mut().get_or_insert_with(Triage::load).is_empty() {
+            return None;
+        }
         *self.verdicts.borrow_mut().entry(id).or_insert_with(|| self.triage.borrow_mut().get_or_insert_with(Triage::load).of(&self.files[id]))
     }
 
@@ -38,9 +41,19 @@ impl App {
 
     /// How many of all the files are kept, rejected and still undecided.
     pub(super) fn tally(&self) -> (usize, usize, usize) {
-        let all = self.everything();
-        let count = |wanted: Option<Verdict>| all.iter().filter(|id| self.verdict(**id) == wanted).count();
-        (count(Some(Verdict::Kept)), count(Some(Verdict::Rejected)), count(None))
+        let all = self.filter.as_ref().map_or(&self.list, |(_, all)| all);
+        if self.triage.borrow_mut().get_or_insert_with(Triage::load).is_empty() {
+            return (0, 0, all.len());
+        }
+        let (mut kept, mut rejected, mut undecided) = (0, 0, 0);
+        for &id in all {
+            match self.verdict(id) {
+                Some(Verdict::Kept) => kept += 1,
+                Some(Verdict::Rejected) => rejected += 1,
+                None => undecided += 1,
+            }
+        }
+        (kept, rejected, undecided)
     }
 
     /// The files a triage has put in one of its three lots, in list order.
@@ -360,10 +373,14 @@ impl App {
     /// Writes the files of this session out in the three lots of a triage,
     /// if any of them has been decided about, and says where.
     pub(super) fn write_triage(&self, session: &str) {
-        let files: Vec<(PathBuf, Option<Verdict>)> = self.everything().into_iter().map(|id| (self.files[id].clone(), self.verdict(id))).collect();
-        if files.iter().all(|(_, verdict)| verdict.is_none()) {
+        if self.triage.borrow_mut().get_or_insert_with(Triage::load).is_empty() {
             return;
         }
+        let all = self.filter.as_ref().map_or(&self.list, |(_, all)| all);
+        if all.iter().all(|&id| self.verdict(id).is_none()) {
+            return;
+        }
+        let files: Vec<(PathBuf, Option<Verdict>)> = all.iter().map(|&id| (self.files[id].clone(), self.verdict(id))).collect();
         if let Some(list) = triage::write_out(session, &files) {
             println!("[triage] {}", list.display());
         }

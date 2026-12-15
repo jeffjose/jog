@@ -108,7 +108,7 @@ pub fn write_png(image: &DynamicImage) -> ImageResult<Vec<u8>> {
 
 /// A PNG written quickly rather than small.
 pub fn write_png_fast(image: &RgbImage) -> ImageResult<Vec<u8>> {
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(image.as_raw().len() / 2);
     image.write_with_encoder(PngEncoder::new_with_quality(Cursor::new(&mut bytes), CompressionType::Fast, FilterType::Sub))?;
     Ok(bytes)
 }
@@ -125,9 +125,15 @@ pub fn write_avif(image: &DynamicImage, alpha: bool, quality: f32, speed: u8, de
     let depth = if depth >= 10 { ravif::BitDepth::Ten } else { ravif::BitDepth::Eight };
     let encoder = ravif::Encoder::new().with_quality(quality).with_alpha_quality(quality).with_speed(speed).with_bit_depth(depth);
     let encoded = if alpha {
-        encoder.encode_rgba(ravif::Img::new(image.to_rgba8().as_raw().as_rgba(), width, height))
+        match image.as_rgba8() {
+            Some(rgba) => encoder.encode_rgba(ravif::Img::new(rgba.as_raw().as_rgba(), width, height)),
+            None => encoder.encode_rgba(ravif::Img::new(image.to_rgba8().as_raw().as_rgba(), width, height)),
+        }
     } else {
-        encoder.encode_rgb(ravif::Img::new(image.to_rgb8().as_raw().as_rgb(), width, height))
+        match image.as_rgb8() {
+            Some(rgb) => encoder.encode_rgb(ravif::Img::new(rgb.as_raw().as_rgb(), width, height)),
+            None => encoder.encode_rgb(ravif::Img::new(image.to_rgb8().as_raw().as_rgb(), width, height)),
+        }
     };
     Ok(encoded.map_err(|error| format!("AVIF: {error}"))?.avif_file)
 }

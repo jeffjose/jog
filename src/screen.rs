@@ -4,8 +4,15 @@
 //! image takes to come up.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::positions::state_dir;
+
+static LAST: AtomicU64 = AtomicU64::new(0);
+
+fn pack((width, height): (u32, u32)) -> u64 {
+    (u64::from(width) << 32) | u64::from(height)
+}
 
 fn file() -> Option<PathBuf> {
     state_dir().map(|dir| dir.join("screen"))
@@ -16,14 +23,24 @@ pub fn remembered() -> Option<(u32, u32)> {
     let text = std::fs::read_to_string(file()?).ok()?;
     let (width, height) = text.trim().split_once(' ')?;
     let size = (width.parse().ok()?, height.parse().ok()?);
-    (size.0 > 0 && size.1 > 0).then_some(size)
+    if size.0 > 0 && size.1 > 0 {
+        LAST.store(pack(size), Ordering::Relaxed);
+        Some(size)
+    } else {
+        None
+    }
 }
 
 /// Keeps a screen size for the next run, when it is news.
 pub fn remember((width, height): (u32, u32)) {
+    let packed = pack((width, height));
+    if LAST.load(Ordering::Relaxed) == packed {
+        return;
+    }
     if remembered() == Some((width, height)) {
         return;
     }
+    LAST.store(packed, Ordering::Relaxed);
     let Some(file) = file() else { return };
     if let Some(dir) = file.parent() {
         let _ = std::fs::create_dir_all(dir);

@@ -98,19 +98,22 @@ pub fn read(path: &Path, spec: Spec) -> Result<Source> {
         ),
     };
     let Decoded { image, native, orientation, frames, delays } = decode_bytes(path, &bytes, spec.target, spec.transform, spec.thumbnail)?;
-    let animation = (!frames.is_empty()).then(|| SourceAnimation {
-        frames: frames.into_iter().map(|frame| flatten(DynamicImage::ImageRgba8(frame), spec.background)).collect(),
-        delays,
-    });
     // An Ultra HDR file's gain map, only once another rendition than the
     // ordinary one is asked for: reading it costs some milliseconds for
     // each such photo, which the ordinary picture has no use for. A
     // thumbnail is always the ordinary rendition.
-    let looked = !spec.thumbnail && spec.hdr != Hdr::Sdr && animation.is_none() && files::is_jpeg(path);
+    let looked = !spec.thumbnail && spec.hdr != Hdr::Sdr && frames.is_empty() && files::is_jpeg(path);
     let gain = match looked {
         true => ultrahdr::gain_map(&bytes),
         false => None,
     };
+    // Release the compressed file buffer before flattening pixel buffers so
+    // peak memory does not hold compressed bytes alongside decoded frames.
+    drop(bytes);
+    let animation = (!frames.is_empty()).then(|| SourceAnimation {
+        frames: frames.into_iter().map(|frame| flatten(DynamicImage::ImageRgba8(frame), spec.background)).collect(),
+        delays,
+    });
     Ok(Source { image: flatten(image, spec.background), native, orientation: transform_for(orientation), animation, gain, looked, format, ultra_hdr })
 }
 
@@ -133,18 +136,22 @@ pub(crate) fn decode_bmp_fast(bytes: &[u8]) -> Result<(DynamicImage, Orientation
                 let top_down = height_signed < 0;
                 let row_stride = (w * 3 + 3) & !3;
                 if let Some(src) = bytes.get(data_offset..data_offset + row_stride.saturating_mul(h)) {
-                    let mut rgb = vec![0u8; w * h * 3];
                     let dst_stride = w * 3;
-                    for y in 0..h {
+                    let total = dst_stride * h;
+                    let mut rgb: Vec<u8> = Vec::with_capacity(total);
+                    let spare = &mut rgb.spare_capacity_mut()[..total];
+                    let convert = |(y, drow): (usize, &mut [std::mem::MaybeUninit<u8>])| {
                         let sy = if top_down { y } else { h - 1 - y };
                         let srow = &src[sy * row_stride..sy * row_stride + dst_stride];
-                        let drow = &mut rgb[y * dst_stride..(y + 1) * dst_stride];
-                        for (d, s) in drow.chunks_exact_mut(3).zip(srow.chunks_exact(3)) {
-                            d[0] = s[2];
-                            d[1] = s[1];
-                            d[2] = s[0];
-                        }
+                        bgr24_to_rgb24_row(srow, drow);
+                    };
+                    if w * h >= 65_536 && dst_stride > 0 {
+                        spare.par_chunks_exact_mut(dst_stride).enumerate().for_each(convert);
+                    } else if dst_stride > 0 {
+                        spare.chunks_exact_mut(dst_stride).enumerate().for_each(convert);
                     }
+                    // SAFETY: Every byte in `0..total` was initialized above.
+                    unsafe { rgb.set_len(total) };
                     if let Some(img) = RgbImage::from_raw(w as u32, h as u32, rgb) {
                         return Ok((DynamicImage::ImageRgb8(img), Orientation::NoTransforms));
                     }
@@ -238,9 +245,10 @@ fn decode_bytes(path: &Path, bytes: &[u8], target: Option<(u32, u32)>, user_tran
             }
         },
         WebP => {
-            // Static WebP decoded via libwebp (C + SIMD), which is 5-10x faster
-            // than the pure-Rust fallback; animated WebP uses `image-webp`.
-            if let Some(decoded) = decode_webp_fast(bytes) {
+            // Static WebP decoded via libwebp (C + SIMD + multi-threaded +
+            // zero-copy external buffer, plus native downscaling for thumbnails);
+            // animated WebP uses `image-webp`.
+            if let Some(decoded) = decode_webp_fast(bytes, target, user_transform, thumbnail) {
                 return Ok(decoded);
             }
             match jog_codec::webp(bytes)? {
@@ -321,22 +329,68 @@ fn decode_jpeg_scaled(bytes: &[u8], target: (u32, u32), user_transform: Transfor
     .flatten()
 }
 
-/// Fast SIMD WebP decode via `libwebp` for static WebP images; returns `None`
-/// for animated WebPs so they fall through to the animation decoder.
-fn decode_webp_fast(bytes: &[u8]) -> Option<Decoded> {
-    let features = webp::BitstreamFeatures::new(bytes)?;
-    if features.has_animation() {
+/// Fast SIMD multi-threaded WebP decode via `libwebp-sys` directly into a
+/// Rust `Vec<u8>` (no `.to_vec()` copy), with native libwebp downscaling for
+/// thumbnails; returns `None` for animated WebPs so they fall through to the
+/// animation decoder.
+fn decode_webp_fast(bytes: &[u8], target: Option<(u32, u32)>, user_transform: Transform, thumbnail: bool) -> Option<Decoded> {
+    use libwebp_sys::*;
+    let mut config = WebPDecoderConfig::new().ok()?;
+    // SAFETY: `bytes` is valid for its length and `config.input` is initialized.
+    let status = unsafe { WebPGetFeatures(bytes.as_ptr(), bytes.len(), &mut config.input) };
+    if status != VP8StatusCode::VP8_STATUS_OK || config.input.has_animation != 0 {
         return None;
     }
-    let decoded = webp::Decoder::new(bytes).decode()?;
-    let (w, h) = (decoded.width(), decoded.height());
-    let image = if decoded.is_alpha() {
-        DynamicImage::ImageRgba8(RgbaImage::from_raw(w, h, decoded.to_vec())?)
-    } else {
-        DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, decoded.to_vec())?)
-    };
+    let (nw, nh) = (config.input.width as u32, config.input.height as u32);
+    if nw == 0 || nh == 0 {
+        return None;
+    }
+    let has_alpha = config.input.has_alpha != 0;
     let orientation = webp_orientation(bytes).unwrap_or(Orientation::NoTransforms);
-    Some(Decoded { image, native: (w, h), orientation, frames: Vec::new(), delays: Vec::new() })
+    config.options.use_threads = 1;
+    let mut out_w = nw;
+    let mut out_h = nh;
+    if thumbnail {
+        if let Some(target) = target {
+            let transform = transform_for(orientation).then(user_transform);
+            let bounds = if transform.swaps_axes() { (target.1, target.0) } else { target };
+            let (dw, dh) = fit_size((nw, nh), bounds, false);
+            if dw < nw || dh < nh {
+                config.options.use_scaling = 1;
+                config.options.scaled_width = dw as i32;
+                config.options.scaled_height = dh as i32;
+                config.options.no_fancy_upsampling = 1;
+                out_w = dw;
+                out_h = dh;
+            }
+        }
+    }
+    let bpp = if has_alpha { 4usize } else { 3usize };
+    let stride = out_w as usize * bpp;
+    let len = stride.checked_mul(out_h as usize)?;
+    let mut buf: Vec<u8> = Vec::with_capacity(len);
+    config.output.colorspace = if has_alpha { WEBP_CSP_MODE::MODE_RGBA } else { WEBP_CSP_MODE::MODE_RGB };
+    config.output.is_external_memory = 1;
+    config.output.u.RGBA = WebPRGBABuffer {
+        rgba: buf.as_mut_ptr(),
+        stride: i32::try_from(stride).ok()?,
+        size: len,
+    };
+    // SAFETY: `buf` has capacity `len` bytes matching `stride * out_h`, and
+    // `WebPDecode` initializes all `len` bytes when returning `VP8_STATUS_OK`.
+    let decode_status = unsafe { WebPDecode(bytes.as_ptr(), bytes.len(), &mut config) };
+    unsafe { WebPFreeDecBuffer(&mut config.output) };
+    if decode_status != VP8StatusCode::VP8_STATUS_OK {
+        return None;
+    }
+    // SAFETY: `WebPDecode` succeeded and wrote all `len` bytes.
+    unsafe { buf.set_len(len) };
+    let image = if has_alpha {
+        DynamicImage::ImageRgba8(RgbaImage::from_raw(out_w, out_h, buf)?)
+    } else {
+        DynamicImage::ImageRgb8(RgbImage::from_raw(out_w, out_h, buf)?)
+    };
+    Some(Decoded { image, native: (nw, nh), orientation, frames: Vec::new(), delays: Vec::new() })
 }
 
 /// EXIF orientation from a WebP RIFF `EXIF` chunk, if present.
@@ -666,7 +720,7 @@ pub fn finish(source: &Source, spec: Spec) -> Result<Frame> {
         if size.0 > w || size.1 > h {
             return enlarge(&to_pixels(image), (w, h), size);
         }
-        Ok(to_pixels(&resize(image, size)?))
+        resize_to_pixels(image, size)
     };
     let animation = match &source.animation {
         Some(animation) => Some(Animation {
@@ -700,13 +754,34 @@ pub fn finish(source: &Source, spec: Spec) -> Result<Frame> {
             if gain.image.dimensions() == size {
                 to_pixels(&gain.image)
             } else {
-                to_pixels(&resize(&gain.image, size)?)
+                resize_to_pixels(&gain.image, size)?
             }
         }
         _ => fit(&source.image)?,
     };
     let frame = Frame { width: size.0, height: size.1, native, pixels, animation };
     Ok(if transform.is_identity() { frame } else { frame.transformed(transform) })
+}
+
+/// Like `finish`, consuming `source` so its full-resolution `RgbImage` is
+/// freed immediately before any rotation/mirror transform allocates the final
+/// rotated pixel buffer (reducing peak memory during parallel prefetch).
+pub fn finish_owned(source: Source, spec: Spec) -> Result<Frame> {
+    let transform = source.orientation.then(spec.transform);
+    if transform.is_identity() {
+        return finish(&source, spec);
+    }
+    let mut no_turn = spec;
+    no_turn.transform = Transform::default();
+    let mut src = source;
+    src.orientation = Transform::default();
+    // Preserve exact pre-rotation bounds by adjusting target if axes swap.
+    if transform.swaps_axes() {
+        no_turn.target = no_turn.target.map(|(w, h)| (h, w));
+    }
+    let frame = finish(&src, no_turn)?;
+    drop(src);
+    Ok(frame.transformed(transform))
 }
 
 /// A smaller copy of a frame fitting `bounds`, for a thumbnail made from a
@@ -793,60 +868,230 @@ fn transform_rgb(src: &RgbImage, t: Transform) -> RgbImage {
 
 /// Converts to 8-bit RGB, compositing any transparency over `background`.
 /// Images with an alpha channel are very often opaque throughout, in which
-/// case the channel is simply dropped. Parallelized across rows for large images.
+/// case the channel is simply dropped. Parallelized and AVX2-accelerated.
 pub fn flatten(image: DynamicImage, background: u32) -> RgbImage {
     if !image.color().has_alpha() {
         return image.into_rgb8();
     }
     let rgba = image.into_rgba8();
-    let (w, h) = (rgba.width() as usize, rgba.height() as usize);
-    let raw = rgba.as_raw();
+    flatten_rgba_slice(rgba.as_raw(), rgba.width(), rgba.height(), background)
+}
+
+/// Like `flatten`, borrowing `image` so callers that already hold `&DynamicImage`
+/// do not have to clone the entire buffer first.
+pub fn flatten_ref(image: &DynamicImage, background: u32) -> RgbImage {
+    if !image.color().has_alpha() {
+        return match image.as_rgb8() {
+            Some(rgb) => rgb.clone(),
+            None => image.to_rgb8(),
+        };
+    }
+    match image.as_rgba8() {
+        Some(rgba) => flatten_rgba_slice(rgba.as_raw(), rgba.width(), rgba.height(), background),
+        None => {
+            let rgba = image.to_rgba8();
+            flatten_rgba_slice(rgba.as_raw(), rgba.width(), rgba.height(), background)
+        }
+    }
+}
+
+fn flatten_rgba_slice(raw: &[u8], width: u32, height: u32, background: u32) -> RgbImage {
+    let (w, h) = (width as usize, height as usize);
     let out_len = w * h * 3;
     let bg = [(background >> 16) as u8, (background >> 8) as u8, background as u8];
     let mut rgb: Vec<u8> = Vec::with_capacity(out_len);
-
-    let process_row = |src_row: &[u8], dst_row: &mut [std::mem::MaybeUninit<u8>]| {
-        // Fast word-wide opaque check per row (auto-vectorizes to AVX2 vpand).
-        let mut all_opaque = 0xFFu8;
-        for px in src_row.chunks_exact(4) {
-            all_opaque &= px[3];
-        }
-        if all_opaque == 255 {
-            for (px, out) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(3)) {
-                out[0].write(px[0]);
-                out[1].write(px[1]);
-                out[2].write(px[2]);
-            }
-        } else {
-            for (px, out) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(3)) {
-                let a = px[3];
-                let c = if a == 255 {
-                    [px[0], px[1], px[2]]
-                } else if a == 0 {
-                    bg
-                } else {
-                    blend_over(px, bg)
-                };
-                out[0].write(c[0]);
-                out[1].write(c[1]);
-                out[2].write(c[2]);
-            }
-        }
-    };
 
     let spare = &mut rgb.spare_capacity_mut()[..out_len];
     if w * h >= 65_536 && w > 0 {
         raw.par_chunks_exact(w * 4)
             .zip(spare.par_chunks_exact_mut(w * 3))
-            .for_each(|(src_row, dst_row)| process_row(src_row, dst_row));
+            .for_each(|(src_row, dst_row)| flatten_rgba_row(src_row, dst_row, bg));
     } else if w > 0 {
         raw.chunks_exact(w * 4)
             .zip(spare.chunks_exact_mut(w * 3))
-            .for_each(|(src_row, dst_row)| process_row(src_row, dst_row));
+            .for_each(|(src_row, dst_row)| flatten_rgba_row(src_row, dst_row, bg));
     }
     // SAFETY: Every byte in `0..out_len` was written above.
     unsafe { rgb.set_len(out_len) };
-    RgbImage::from_raw(rgba.width(), rgba.height(), rgb).expect("buffer matches dimensions")
+    RgbImage::from_raw(width, height, rgb).expect("buffer matches dimensions")
+}
+
+#[inline]
+fn flatten_rgba_row(src_row: &[u8], dst_row: &mut [std::mem::MaybeUninit<u8>], bg: [u8; 3]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && src_row.len() >= 40 {
+            // SAFETY: AVX2 support verified above and row has >= 10 pixels.
+            unsafe { flatten_rgba_row_avx2(src_row, dst_row, bg) };
+            return;
+        }
+    }
+    let mut all_opaque = 0xFFu8;
+    for px in src_row.chunks_exact(4) {
+        all_opaque &= px[3];
+    }
+    if all_opaque == 255 {
+        for (px, out) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(3)) {
+            out[0].write(px[0]);
+            out[1].write(px[1]);
+            out[2].write(px[2]);
+        }
+    } else {
+        for (px, out) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(3)) {
+            let a = px[3];
+            let c = if a == 255 {
+                [px[0], px[1], px[2]]
+            } else if a == 0 {
+                bg
+            } else {
+                blend_over(px, bg)
+            };
+            out[0].write(c[0]);
+            out[1].write(c[1]);
+            out[2].write(c[2]);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn flatten_rgba_row_avx2(src_row: &[u8], dst_row: &mut [std::mem::MaybeUninit<u8>], bg: [u8; 3]) {
+    use std::arch::x86_64::*;
+    let n = src_row.len() / 4;
+    let src_ptr = src_row.as_ptr();
+    let dst_ptr = dst_row.as_mut_ptr().cast::<u8>();
+
+    // Fast AVX2 check whether every alpha byte in this row is 255.
+    let mut acc = _mm256_set1_epi8(-1);
+    let mut i = 0usize;
+    let check_end = n & !7;
+    while i < check_end {
+        let v = _mm256_loadu_si256(src_ptr.add(i * 4).cast::<__m256i>());
+        acc = _mm256_and_si256(acc, v);
+        i += 8;
+    }
+    let alpha_mask = 0x8888_8888u32 as i32;
+    let mut opaque = (_mm256_movemask_epi8(_mm256_cmpeq_epi8(acc, _mm256_set1_epi8(-1))) & alpha_mask) == alpha_mask;
+    while opaque && i < n {
+        if *src_ptr.add(i * 4 + 3) != 255 {
+            opaque = false;
+        }
+        i += 1;
+    }
+
+    let shuf_rgba_to_rgb = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
+    if opaque {
+        // Pack 8 RGBA pixels (32 bytes) -> 24 RGB bytes per iteration using
+        // overlapping 16-byte stores (safe while `(i + 8) * 3 + 4 <= n * 3`).
+        let simd_end = n.saturating_sub(2) & !7;
+        let mut p = 0usize;
+        while p < simd_end {
+            let s = src_ptr.add(p * 4);
+            let d = dst_ptr.add(p * 3);
+            let lo = _mm_shuffle_epi8(_mm_loadu_si128(s.cast::<__m128i>()), shuf_rgba_to_rgb);
+            let hi = _mm_shuffle_epi8(_mm_loadu_si128(s.add(16).cast::<__m128i>()), shuf_rgba_to_rgb);
+            _mm_storeu_si128(d.cast::<__m128i>(), lo);
+            _mm_storeu_si128(d.add(12).cast::<__m128i>(), hi);
+            p += 8;
+        }
+        while p < n {
+            let s = p * 4;
+            let d = p * 3;
+            *dst_ptr.add(d) = *src_ptr.add(s);
+            *dst_ptr.add(d + 1) = *src_ptr.add(s + 1);
+            *dst_ptr.add(d + 2) = *src_ptr.add(s + 2);
+            p += 1;
+        }
+        return;
+    }
+
+    // Semi-transparent AVX2 path: exact bit-for-bit match to `blend_over`:
+    //   blended = c * alpha + bg * (255 - alpha) + 128  (max 65153 <= u16::MAX)
+    //   out = (blended + (blended >> 8)) >> 8           (max 65407 <= u16::MAX)
+    let v255 = _mm256_set1_epi16(255);
+    let v128 = _mm256_set1_epi16(128);
+    let bg16 = _mm256_setr_epi16(
+        bg[0] as i16, bg[1] as i16, bg[2] as i16, 0,
+        bg[0] as i16, bg[1] as i16, bg[2] as i16, 0,
+        bg[0] as i16, bg[1] as i16, bg[2] as i16, 0,
+        bg[0] as i16, bg[1] as i16, bg[2] as i16, 0,
+    );
+    let simd_end = n.saturating_sub(2) & !3;
+    let mut p = 0usize;
+    while p < simd_end {
+        let p8 = _mm_loadu_si128(src_ptr.add(p * 4).cast::<__m128i>());
+        let p16 = _mm256_cvtepu8_epi16(p8);
+        // Broadcast each pixel's alpha into all 4 u16 lanes of that pixel.
+        let a16 = _mm256_shufflehi_epi16(_mm256_shufflelo_epi16(p16, 0xFF), 0xFF);
+        let inv_a16 = _mm256_sub_epi16(v255, a16);
+        let fg_term = _mm256_mullo_epi16(p16, a16);
+        let bg_term = _mm256_mullo_epi16(bg16, inv_a16);
+        let blended = _mm256_add_epi16(_mm256_add_epi16(fg_term, bg_term), v128);
+        let res16 = _mm256_srli_epi16(_mm256_add_epi16(blended, _mm256_srli_epi16(blended, 8)), 8);
+        let lo = _mm256_castsi256_si128(res16);
+        let hi = _mm256_extracti128_si256(res16, 1);
+        let packed = _mm_packus_epi16(lo, hi);
+        let rgb12 = _mm_shuffle_epi8(packed, shuf_rgba_to_rgb);
+        _mm_storeu_si128(dst_ptr.add(p * 3).cast::<__m128i>(), rgb12);
+        p += 4;
+    }
+    while p < n {
+        let s = p * 4;
+        let d = p * 3;
+        let px = std::slice::from_raw_parts(src_ptr.add(s), 4);
+        let a = px[3];
+        let c = if a == 255 {
+            [px[0], px[1], px[2]]
+        } else if a == 0 {
+            bg
+        } else {
+            blend_over(px, bg)
+        };
+        *dst_ptr.add(d) = c[0];
+        *dst_ptr.add(d + 1) = c[1];
+        *dst_ptr.add(d + 2) = c[2];
+        p += 1;
+    }
+}
+
+#[inline]
+fn bgr24_to_rgb24_row(src: &[u8], dst: &mut [std::mem::MaybeUninit<u8>]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("ssse3") && dst.len() >= 16 {
+            // SAFETY: SSSE3 support verified above.
+            unsafe { bgr24_to_rgb24_row_ssse3(src, dst) };
+            return;
+        }
+    }
+    for (d, s) in dst.chunks_exact_mut(3).zip(src.chunks_exact(3)) {
+        d[0].write(s[2]);
+        d[1].write(s[1]);
+        d[2].write(s[0]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn bgr24_to_rgb24_row_ssse3(src: &[u8], dst: &mut [std::mem::MaybeUninit<u8>]) {
+    use std::arch::x86_64::*;
+    let shuf = _mm_setr_epi8(2, 1, 0, 5, 4, 3, 8, 7, 6, 11, 10, 9, -1, -1, -1, -1);
+    let len = dst.len();
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr().cast::<u8>();
+    let mut i = 0usize;
+    while i + 16 <= len {
+        let v = _mm_loadu_si128(src_ptr.add(i).cast::<__m128i>());
+        let out = _mm_shuffle_epi8(v, shuf);
+        _mm_storeu_si128(dst_ptr.add(i).cast::<__m128i>(), out);
+        i += 12;
+    }
+    while i + 3 <= len {
+        *dst_ptr.add(i) = *src_ptr.add(i + 2);
+        *dst_ptr.add(i + 1) = *src_ptr.add(i + 1);
+        *dst_ptr.add(i + 2) = *src_ptr.add(i);
+        i += 3;
+    }
 }
 
 /// Converts a row of packed RGB24 bytes to `0RGB` u32 pixels.
@@ -905,15 +1150,16 @@ unsafe fn rgb24_to_0rgb_row_avx2(src: &[u8], dst: &mut [std::mem::MaybeUninit<u3
 /// The pixels of an RGB image in the `0RGB` layout, SIMD-accelerated and
 /// parallelized for large images without zero-fill page-fault overhead.
 pub(crate) fn to_pixels(rgb: &RgbImage) -> Vec<u32> {
-    let width = rgb.width() as usize;
-    let height = rgb.height() as usize;
+    to_pixels_slice(rgb.as_raw(), rgb.width() as usize, rgb.height() as usize)
+}
+
+fn to_pixels_slice(raw: &[u8], width: usize, height: usize) -> Vec<u32> {
     let len = width * height;
     if len == 0 {
         return Vec::new();
     }
     let mut pixels: Vec<u32> = Vec::with_capacity(len);
     let spare = &mut pixels.spare_capacity_mut()[..len];
-    let raw = rgb.as_raw();
     if len >= 131_072 {
         spare.par_chunks_exact_mut(width).zip(raw.par_chunks_exact(width * 3)).for_each(|(out, row)| {
             rgb24_to_0rgb_row(row, out);
@@ -926,11 +1172,38 @@ pub(crate) fn to_pixels(rgb: &RgbImage) -> Vec<u32> {
     pixels
 }
 
+/// Shrinks an RGB image and converts straight to `0RGB` using the scaler's
+/// reusable scratch buffer, avoiding an intermediate `RgbImage` allocation
+/// and its page faults on every decode.
+fn resize_to_pixels(src: &RgbImage, (width, height): (u32, u32)) -> Result<Vec<u32>> {
+    let from = (src.width(), src.height());
+    let src_pixels = from.0 as usize * from.1 as usize;
+    let small = width as usize * height as usize <= 512 * 512 && src_pixels <= 1024 * 1024;
+    let huge = src_pixels > 16_000_000;
+    let scale = |scaler: &mut Scaler| -> Result<Vec<u32>> {
+        let rgb = scaler.scale_rgb_ref(src.as_raw(), from, (width, height), Filter::Lanczos3)?;
+        let out = to_pixels_slice(rgb, width as usize, height as usize);
+        if huge {
+            scaler.release_large_buffers();
+        }
+        Ok(out)
+    };
+    if small { render::with_small_scaler(scale) } else { render::with_scaler(scale) }
+}
+
 /// Shrinks an image with the sharper filter.
 fn resize(src: &RgbImage, (width, height): (u32, u32)) -> Result<RgbImage> {
     let from = (src.width(), src.height());
-    let small = width as usize * height as usize <= 512 * 512 && from.0 as usize * from.1 as usize <= 1024 * 1024;
-    let scale = |scaler: &mut Scaler| scaler.scale_rgb(src.as_raw(), from, (width, height), Filter::Lanczos3);
+    let src_pixels = from.0 as usize * from.1 as usize;
+    let small = width as usize * height as usize <= 512 * 512 && src_pixels <= 1024 * 1024;
+    let huge = src_pixels > 16_000_000;
+    let scale = |scaler: &mut Scaler| -> Result<Vec<u8>> {
+        let out = scaler.scale_rgb(src.as_raw(), from, (width, height), Filter::Lanczos3)?;
+        if huge {
+            scaler.release_large_buffers();
+        }
+        Ok(out)
+    };
     let pixels = if small { render::with_small_scaler(scale) } else { render::with_scaler(scale) }?;
     Ok(RgbImage::from_raw(width, height, pixels).expect("buffer matches dimensions"))
 }
@@ -1053,6 +1326,41 @@ mod tests {
         let small = shrink(&frame, (100, 100)).unwrap();
         assert_eq!((small.width, small.height, small.native), (100, 50, (4000, 2000)));
         assert!(small.pixels.iter().all(|&p| p == 0x808080));
+    }
+
+    #[test]
+    fn flatten_simd_matches_scalar_exact() {
+        for bg in [0x000000u32, 0x123456, 0xFFFFFF, 0x8040C0] {
+            let bg_rgb = [(bg >> 16) as u8, (bg >> 8) as u8, bg as u8];
+            for width in [1usize, 3, 8, 9, 10, 11, 15, 16, 17, 24, 31, 32, 33, 64] {
+                // Opaque row
+                let opaque_raw: Vec<u8> = (0..width).flat_map(|i| [(i * 17) as u8, (i * 31) as u8, (i * 53) as u8, 255u8]).collect();
+                let img = DynamicImage::ImageRgba8(image::RgbaImage::from_raw(width as u32, 1, opaque_raw.clone()).unwrap());
+                let flat = flatten(img, bg);
+                let expected: Vec<u8> = opaque_raw.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+                assert_eq!(flat.as_raw(), &expected, "opaque width={width} bg={bg:06x}");
+
+                // Semi-transparent row covering all edge alphas (0, 1, 127, 128, 254, 255)
+                let semi_raw: Vec<u8> = (0..width)
+                    .flat_map(|i| {
+                        let a = match i % 7 {
+                            0 => 0,
+                            1 => 1,
+                            2 => 127,
+                            3 => 128,
+                            4 => 254,
+                            5 => 255,
+                            _ => (i * 37) as u8,
+                        };
+                        [(i * 29 + 7) as u8, (i * 61 + 3) as u8, (i * 97 + 11) as u8, a]
+                    })
+                    .collect();
+                let img = DynamicImage::ImageRgba8(image::RgbaImage::from_raw(width as u32, 1, semi_raw.clone()).unwrap());
+                let flat = flatten(img, bg);
+                let expected: Vec<u8> = semi_raw.chunks_exact(4).flat_map(|p| blend_over(p, bg_rgb)).collect();
+                assert_eq!(flat.as_raw(), &expected, "semi width={width} bg={bg:06x}");
+            }
+        }
     }
 
     fn source(image: DynamicImage, orientation: Orientation, background: u32) -> Source {

@@ -68,18 +68,40 @@ pub fn draw_image(dst: &mut [u32], window: (u32, u32), frame: &Frame, picture: u
         let win_w_u = win_w as usize;
         let win_h_u = win_h as usize;
         if rows.start > 0 || rows.end < win_h_u || span.start > 0 || span.end < win_w_u {
-            let band_rows = 8usize;
-            dst.par_chunks_mut(win_w_u * band_rows).enumerate().for_each(|(band, chunk)| {
-                let y_base = band * band_rows;
-                for (dy, row) in chunk.chunks_exact_mut(win_w_u).enumerate() {
-                    let y = y_base + dy;
-                    if y >= rows.start && y < rows.end {
+            // Clear top/bottom letterbox margins as flat contiguous slices.
+            if rows.start > 0 {
+                let top = &mut dst[..rows.start * win_w_u];
+                if top.len() >= 1 << 16 {
+                    top.par_chunks_mut(1 << 15).for_each(|part| part.fill(background));
+                } else {
+                    top.fill(background);
+                }
+            }
+            if rows.end < win_h_u {
+                let bottom = &mut dst[rows.end * win_w_u..];
+                if bottom.len() >= 1 << 16 {
+                    bottom.par_chunks_mut(1 << 15).for_each(|part| part.fill(background));
+                } else {
+                    bottom.fill(background);
+                }
+            }
+            // Only touch middle rows if pillarboxed (left/right margins exist).
+            if span.start > 0 || span.end < win_w_u {
+                let mid = &mut dst[rows.start * win_w_u..rows.end * win_w_u];
+                let margin_pixels = (span.start + (win_w_u - span.end)) * (rows.end - rows.start);
+                if margin_pixels >= 1 << 16 {
+                    let band_rows = 8usize;
+                    mid.par_chunks_mut(win_w_u * band_rows).for_each(|chunk| {
+                        for row in chunk.chunks_exact_mut(win_w_u) {
+                            clear_around(row, &span, background);
+                        }
+                    });
+                } else {
+                    for row in mid.chunks_exact_mut(win_w_u) {
                         clear_around(row, &span, background);
-                    } else {
-                        row.fill(background);
                     }
                 }
-            });
+            }
         }
         if resample(dst, win_w as usize, frame, pixels, layout, &visible).is_ok() {
             return;
@@ -92,25 +114,48 @@ pub fn draw_image(dst: &mut [u32], window: (u32, u32), frame: &Frame, picture: u
     };
     let columns: Vec<u32> =
         (visible.x0..visible.x1).map(|x| nearest(x - layout.x, layout.width, fw) as u32).collect();
+    debug_assert!(columns.iter().all(|&c| (c as usize) < fw));
     let win_w_u = win_w as usize;
     let full_w = span.start == 0 && span.end == win_w_u;
     let band_rows = 8usize;
+    let span_start = span.start;
+    let span_end = span.end;
     dst.par_chunks_mut(win_w_u * band_rows).enumerate().for_each(|(band, chunk)| {
         let y_base = band * band_rows;
-        for (dy, row) in chunk.chunks_exact_mut(win_w_u).enumerate() {
+        let mut prev_from = usize::MAX;
+        let mut prev_row_off = 0usize;
+        for dy in 0..chunk.len() / win_w_u {
             let y = y_base + dy;
+            let row_off = dy * win_w_u;
             if y < rows.start || y >= rows.end {
-                row.fill(background);
+                chunk[row_off..row_off + win_w_u].fill(background);
+                prev_from = usize::MAX;
                 continue;
             }
             if !full_w {
-                clear_around(row, &span, background);
+                clear_around(&mut chunk[row_off..row_off + win_w_u], &span, background);
             }
             let from = nearest(y as i32 - layout.y, layout.height, fh) * fw;
-            let source = &pixels[from..from + fw];
-            for (pixel, &column) in row[span.clone()].iter_mut().zip(&columns) {
-                *pixel = source[column as usize];
+            if from == prev_from {
+                // Zoomed in: consecutive output rows sample the same source row;
+                // copy the already-gathered pixels with memcpy instead of re-gathering.
+                let src_start = prev_row_off + span_start;
+                let dst_start = row_off + span_start;
+                let len = span_end - span_start;
+                chunk.copy_within(src_start..src_start + len, dst_start);
+                continue;
             }
+            let source = &pixels[from..from + fw];
+            let out = &mut chunk[row_off + span_start..row_off + span_end];
+            // SAFETY: `nearest` clamps every column index strictly below `fw == source.len()`.
+            unsafe {
+                let sptr = source.as_ptr();
+                for (pixel, &column) in out.iter_mut().zip(&columns) {
+                    *pixel = *sptr.add(column as usize);
+                }
+            }
+            prev_from = from;
+            prev_row_off = row_off;
         }
     });
 }

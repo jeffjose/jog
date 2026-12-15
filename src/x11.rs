@@ -381,25 +381,31 @@ impl VideoWindow {
     pub fn show(&mut self, place: Option<[i32; 4]>) {
         // SAFETY: the window is this one's own, alive until drop.
         unsafe {
+            let mut changed = false;
             match place.filter(|[_, _, w, h]| *w > 0 && *h > 0) {
                 Some(place) => {
                     if place != self.place {
                         (self.x11.move_resize_window)(self.display, self.id, place[0], place[1], place[2] as c_uint, place[3] as c_uint);
                         self.place = place;
+                        changed = true;
                     }
                     if !self.shown {
                         (self.x11.map_window)(self.display, self.id);
                         (self.x11.raise_window)(self.display, self.id);
                         self.shown = true;
+                        changed = true;
                     }
                 }
                 None if self.shown => {
                     (self.x11.unmap_window)(self.display, self.id);
                     self.shown = false;
+                    changed = true;
                 }
                 None => return,
             }
-            (self.x11.flush)(self.display);
+            if changed {
+                (self.x11.flush)(self.display);
+            }
         }
     }
 

@@ -221,7 +221,45 @@ pub(crate) const WATCHED: &[(&str, Kind, Tell)] = &[
 ];
 
 pub(crate) fn watched(property: &str) -> Option<usize> {
-    WATCHED.iter().position(|(name, ..)| *name == property)
+    match property {
+        "eof-reached" => Some(0),
+        "time-pos" => Some(1),
+        "duration" => Some(2),
+        "pause" => Some(3),
+        "seeking" => Some(4),
+        "vo-configured" => Some(5),
+        "path" => Some(6),
+        "volume" => Some(7),
+        "track-list/count" => Some(8),
+        "video-format" => Some(9),
+        "video-params/gamma" => Some(10),
+        "video-params/primaries" => Some(11),
+        "container-fps" => Some(12),
+        "frame-drop-count" => Some(13),
+        "vo-drop-frame-count" => Some(14),
+        "decoder-frame-drop-count" => Some(15),
+        "track-list" => Some(16),
+        "chapter-list" => Some(17),
+        "aid" => Some(18),
+        "sid" => Some(19),
+        "sub-delay" => Some(20),
+        "audio-delay" => Some(21),
+        "width" => Some(22),
+        "height" => Some(23),
+        "video-params/rotate" => Some(24),
+        "video-params/pixelformat" => Some(25),
+        "video-bitrate" => Some(26),
+        "hwdec-current" => Some(27),
+        "file-format" => Some(28),
+        "estimated-vf-fps" => Some(29),
+        "audio-codec-name" => Some(30),
+        "audio-params/channel-count" => Some(31),
+        "audio-params/samplerate" => Some(32),
+        "audio-bitrate" => Some(33),
+        "avsync" => Some(34),
+        "demuxer-cache-duration" => Some(35),
+        _ => None,
+    }
 }
 
 thread_local! {
@@ -258,5 +296,13 @@ mod tests {
             assert_eq!(Role::from_word(role.word()), Some(role));
         }
         assert_eq!(Role::from_word("nothing"), None);
+    }
+
+    #[test]
+    fn watched_lookup_matches_table() {
+        for (i, (name, ..)) in WATCHED.iter().enumerate() {
+            assert_eq!(watched(name), Some(i), "{name}");
+        }
+        assert_eq!(watched("not-watched"), None);
     }
 }

@@ -19,7 +19,7 @@ use std::sync::mpsc;
 
 use super::engine::Engine;
 use super::wire::{self, Mapped, Notice, Reply, Request};
-use super::{Kind, Known, Role, Signal, DEBUG, WATCHED};
+use super::{Kind, Known, Role, Signal, DEBUG};
 
 /// The descriptor the socket to jog's process is handed on.
 pub(super) const SOCKET_FD: i32 = 3;
@@ -109,7 +109,6 @@ pub fn main(args: &[String]) -> ExitCode {
 
     let test_crash = TestCrash { gpu: std::env::var(CRASH_ON).ok().filter(|text| !text.is_empty()), always: std::env::var(CRASH_ALWAYS_ON).ok().filter(|text| !text.is_empty()) };
     let mut gpu = role.gpu() && hwdec == "1";
-    let mut told: Vec<Option<Known>> = vec![None; WATCHED.len()];
     let mut buffer: Option<Mapped> = None;
     // Drawing ahead: the slots' states, their buffers, the size to draw
     // at, and how many frames have been drawn.
@@ -126,11 +125,7 @@ pub fn main(args: &[String]) -> ExitCode {
     for input in inbox {
         match input {
             Input::Wake(Signal::Events) => {
-                let events = engine.events();
-                // The watched properties that changed, and only those.
-                let now = engine.known_values();
-                let changed: Vec<(u8, Option<Known>)> = now.iter().enumerate().filter(|(index, value)| told[*index] != **value).map(|(index, value)| (index as u8, value.clone())).collect();
-                told = now;
+                let (events, changed) = engine.events_with_changes();
                 if !events.is_empty() || !changed.is_empty() {
                     say(Notice::Events { events, changed });
                 }

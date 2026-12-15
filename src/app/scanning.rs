@@ -73,7 +73,6 @@ impl App {
         }
         let found = std::mem::take(&mut scan.waiting);
         let early = scan.opened.elapsed() < FOLLOW;
-        self.verdicts.borrow_mut().clear();
         let (viewed, focus) = (self.id(), self.list[self.focus()]);
         let following = self.pos == 0 && self.grid.is_none() && early;
         let query = self.filter.as_ref().map(|(typed, _)| Query::parse(typed));
@@ -132,10 +131,13 @@ impl App {
         }
         if self.shuffled {
             let mut rng = crate::rng::Rng::from_clock();
+            let from = (self.pos + 1).min(list.len());
+            list.reserve(new.len());
             for id in new {
-                let from = (self.pos + 1).min(list.len());
                 let at = from + rng.below(list.len() - from + 1);
-                list.insert(at, id);
+                list.push(id);
+                let last = list.len() - 1;
+                list.swap(at, last);
             }
             return;
         }
@@ -152,7 +154,6 @@ impl App {
             let order = files::found_order(sort, (&self.files[*a], placed(a)), (&self.files[*b], placed(b)));
             if reversed { order.reverse() } else { order }
         };
-        new.sort_by(|a, b| placed(a).rank.cmp(&placed(b).rank));
         new.sort_by(order);
         insert_sorted(list, new, order);
     }
@@ -200,11 +201,14 @@ impl App {
 /// goes looked for by halves, a few comparisons each however long the list
 /// is, and all put in at once. Each goes after those it ties with.
 fn insert_sorted(list: &mut Vec<usize>, new: Vec<usize>, order: impl Fn(&usize, &usize) -> std::cmp::Ordering) {
-    let places: Vec<usize> = new.iter().map(|id| list.partition_point(|old| order(old, id) != std::cmp::Ordering::Greater)).collect();
     let old = std::mem::take(list);
     list.reserve(old.len() + new.len());
     let mut from = 0;
-    for (id, at) in new.into_iter().zip(places) {
+    for id in new {
+        // Both `old` and `new` are already sorted: advance `from` monotonically
+        // instead of re-searching `old[..from]` for every element.
+        let offset = old[from..].partition_point(|old_id| order(old_id, &id) != std::cmp::Ordering::Greater);
+        let at = from + offset;
         list.extend_from_slice(&old[from..at]);
         list.push(id);
         from = at;

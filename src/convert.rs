@@ -271,9 +271,18 @@ pub fn encode(image: &DynamicImage, source: Option<&[u8]>, format: Format, setti
     run.unwrap_or_else(|_| Err(format!("the {} encoder failed", format.name()).into()))
 }
 
+fn has_non_opaque_alpha(image: &DynamicImage) -> bool {
+    if !image.color().has_alpha() {
+        return false;
+    }
+    if let Some(rgba) = image.as_rgba8() {
+        return rgba.as_raw().chunks_exact(4).any(|px| px[3] != 255);
+    }
+    image.to_rgba8().as_raw().chunks_exact(4).any(|px| px[3] != 255)
+}
+
 fn encode_inner(image: &DynamicImage, source: Option<&[u8]>, format: Format, settings: &Settings) -> Result<Encoded> {
     let (width, height) = (image.width() as usize, image.height() as usize);
-    let alpha = image.color().has_alpha() && image.to_rgba8().pixels().any(|px| px[3] != 255);
     let how = settings.describe(format);
     let bytes = match format {
         Format::Jxl => {
@@ -287,18 +296,28 @@ fn encode_inner(image: &DynamicImage, source: Option<&[u8]>, format: Format, set
                     Err(error) => eprintln!("jog: cannot repack the JPEG ({error:?}), encoding it instead"),
                 }
             }
+            let alpha = has_non_opaque_alpha(image);
             let mut config = jixel::EncodeConfig::default().with_speed(jxl.effort.speed());
             config = if jxl.lossless { config.with_lossless(true) } else { config.with_quality(jxl.quality) };
             match alpha {
-                true => jixel::encode_image_with_alpha(image.to_rgba8().as_raw(), width, height, &config),
-                false => jixel::encode_image(image.to_rgb8().as_raw(), width, height, &config),
+                true => match image.as_rgba8() {
+                    Some(rgba) => jixel::encode_image_with_alpha(rgba.as_raw(), width, height, &config),
+                    None => jixel::encode_image_with_alpha(image.to_rgba8().as_raw(), width, height, &config),
+                },
+                false => match image.as_rgb8() {
+                    Some(rgb) => jixel::encode_image(rgb.as_raw(), width, height, &config),
+                    None => jixel::encode_image(image.to_rgb8().as_raw(), width, height, &config),
+                },
             }
             .map_err(|error| format!("JPEG XL: {error:?}"))?
         }
-        Format::Avif => jog_codec::write_avif(image, alpha, settings.avif.quality, settings.avif.speed, settings.avif.depth)?,
+        Format::Avif => {
+            let alpha = has_non_opaque_alpha(image);
+            jog_codec::write_avif(image, alpha, settings.avif.quality, settings.avif.speed, settings.avif.depth)?
+        }
         Format::Jpeg => {
             let jpeg = &settings.jpeg;
-            let rgb = decode::flatten(image.clone(), JPEG_BACKGROUND);
+            let rgb = decode::flatten_ref(image, JPEG_BACKGROUND);
             let mut compress = mozjpeg::Compress::new(mozjpeg::ColorSpace::JCS_RGB);
             compress.set_size(width, height);
             compress.set_quality(jpeg.quality);
@@ -317,20 +336,33 @@ fn encode_inner(image: &DynamicImage, source: Option<&[u8]>, format: Format, set
         }
         Format::Png => jog_codec::write_png(image)?,
         Format::WebP => {
+            let alpha = has_non_opaque_alpha(image);
             let webp = &settings.webp;
             let mut config = webp::WebPConfig::new().map_err(|()| "WebP: no encoder settings")?;
             config.quality = webp.quality;
             config.method = i32::from(webp.method);
             config.lossless = i32::from(webp.lossless);
-            let (rgba, rgb);
+            let (rgba_owned, rgb_owned);
             let encoder = match alpha {
                 true => {
-                    rgba = image.to_rgba8();
-                    webp::Encoder::from_rgba(rgba.as_raw(), width as u32, height as u32)
+                    let raw = match image.as_rgba8() {
+                        Some(rgba) => rgba.as_raw(),
+                        None => {
+                            rgba_owned = image.to_rgba8();
+                            rgba_owned.as_raw()
+                        }
+                    };
+                    webp::Encoder::from_rgba(raw, width as u32, height as u32)
                 }
                 false => {
-                    rgb = image.to_rgb8();
-                    webp::Encoder::from_rgb(rgb.as_raw(), width as u32, height as u32)
+                    let raw = match image.as_rgb8() {
+                        Some(rgb) => rgb.as_raw(),
+                        None => {
+                            rgb_owned = image.to_rgb8();
+                            rgb_owned.as_raw()
+                        }
+                    };
+                    webp::Encoder::from_rgb(raw, width as u32, height as u32)
                 }
             };
             encoder.encode_advanced(&config).map_err(|error| format!("WebP: {error:?}"))?.to_vec()
@@ -349,11 +381,35 @@ pub fn convert(path: &Path, format: Format, settings: &Settings, transform: Tran
     if target.exists() {
         return Err(format!("{} is there already", target.display()).into());
     }
-    let source = std::fs::read(path)?;
-    let image = turned(decode::open(path)?, transform);
-    // A JPEG turned cannot be repacked as it is: it is encoded.
-    let source = transform.is_identity().then_some(&source[..]);
-    let mut encoded = encode(&image, source, format, settings)?;
+    // Fast path for JPEG -> JXL lossless repack: read the JPEG bytes once and
+    // transcode directly without decoding a multi-megabyte `DynamicImage`.
+    let repack_candidate = format == Format::Jxl
+        && settings.jxl.recompress_jpeg
+        && !settings.jxl.lossless
+        && transform.is_identity()
+        && crate::files::is_jpeg(path);
+    let mut encoded = if repack_candidate {
+        let source = std::fs::read(path)?;
+        if source.starts_with(b"\xFF\xD8\xFF") {
+            let config = jixel::JpegTranscodeConfig::default();
+            match jixel::encode_jpeg_lossless_with_config(&source, &config) {
+                Ok(bytes) => Encoded { bytes, how: "the JPEG repacked, nothing lost".to_string() },
+                Err(error) => {
+                    eprintln!("jog: cannot repack the JPEG ({error:?}), encoding it instead");
+                    let (img, orient) = jog_codec::still(&source, Some(image::ImageFormat::Jpeg))?;
+                    let mut img = img;
+                    img.apply_orientation(orient);
+                    encode(&img, None, format, settings)?
+                }
+            }
+        } else {
+            let image = decode::open(path)?;
+            encode(&image, Some(&source), format, settings)?
+        }
+    } else {
+        let image = turned(decode::open(path)?, transform);
+        encode(&image, None, format, settings)?
+    };
     if !transform.is_identity() {
         encoded.how.push_str(", turned as shown");
     }
@@ -422,12 +478,20 @@ fn decode_encoded(bytes: &[u8], format: Format) -> Option<DynamicImage> {
 }
 
 pub fn score(original: &image::RgbImage, distorted: &image::RgbImage) -> Option<f64> {
+    use rayon::prelude::*;
     use ssimulacra2::{ColorPrimaries, Rgb, TransferCharacteristic};
+    static U8_TO_F32: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let lut = U8_TO_F32.get_or_init(|| std::array::from_fn(|i| i as f32 / 255.0));
     let frame = |image: &image::RgbImage| {
-        let data = image.pixels().map(|p| [f32::from(p[0]) / 255.0, f32::from(p[1]) / 255.0, f32::from(p[2]) / 255.0]).collect();
+        let raw = image.as_raw();
+        let data: Vec<[f32; 3]> = raw
+            .par_chunks_exact(3)
+            .map(|p| [lut[p[0] as usize], lut[p[1] as usize], lut[p[2] as usize]])
+            .collect();
         Rgb::new(data, image.width() as usize, image.height() as usize, TransferCharacteristic::SRGB, ColorPrimaries::BT709).ok()
     };
-    ssimulacra2::compute_frame_ssimulacra2(frame(original)?, frame(distorted)?).ok()
+    let (a, b) = rayon::join(|| frame(original), || frame(distorted));
+    ssimulacra2::compute_frame_ssimulacra2(a?, b?).ok()
 }
 
 /// Where the settings saved from the Convert panel are kept. They are
@@ -508,7 +572,7 @@ pub fn convert_all(paths: &[PathBuf], format: Format, settings: &Settings) -> bo
         let all = if names.len() == 2 { "both" } else { "all" };
         eprintln!("jog: {} would {all} become {}: left alone", names.join(" and "), target.display());
     }
-    let clashing: Vec<&PathBuf> = clashes.iter().flat_map(|(_, sources)| sources.iter().copied()).collect();
+    let clashing: std::collections::HashSet<&PathBuf> = clashes.iter().flat_map(|(_, sources)| sources.iter().copied()).collect();
     let todo: Vec<&PathBuf> = todo.into_iter().filter(|path| !clashing.contains(path)).collect();
     let (total, mut failed, mut before, mut after) = (todo.len(), clashing.len(), 0, 0);
     let started = std::time::Instant::now();

@@ -30,7 +30,10 @@ pub struct Place {
 }
 
 /// Scales pictures, and holds on to the working buffer it needs to do so.
-pub struct Scaler(fir::Resizer);
+pub struct Scaler {
+    resizer: fir::Resizer,
+    rgb_buf: Vec<u8>,
+}
 
 impl Default for Scaler {
     fn default() -> Self {
@@ -41,7 +44,7 @@ impl Default for Scaler {
 impl Scaler {
     #[inline(never)]
     pub fn new() -> Self {
-        Self(fir::Resizer::new())
+        Self { resizer: fir::Resizer::new(), rgb_buf: Vec::new() }
     }
 
     /// Scales `0RGB` pixels, or the `crop` (x, y, width, height) of them,
@@ -52,7 +55,7 @@ impl Scaler {
         let mut target = fir::images::Image::from_slice_u8(to.0, to.1, bytemuck::cast_slice_mut(dst), fir::PixelType::U8x4)?;
         let source = source.image_view::<fir::pixels::U8x4>().ok_or("pixel type")?;
         let mut target = fir::IntoImageViewMut::image_view_mut::<fir::pixels::U8x4>(&mut target).ok_or("pixel type")?;
-        self.0.resize_typed(&source, &mut target, &options(filter, crop))?;
+        self.resizer.resize_typed(&source, &mut target, &options(filter, crop))?;
         Ok(())
     }
 
@@ -61,7 +64,7 @@ impl Scaler {
     pub fn scale_into(&mut self, src: &[u32], size: (u32, u32), crop: [f64; 4], dst: &mut [u32], at: Place, filter: Filter) -> Result<()> {
         let source = fir::images::ImageRef::new(size.0, size.1, bytemuck::cast_slice(src), fir::PixelType::U8x4)?;
         let source = source.image_view::<fir::pixels::U8x4>().ok_or("pixel type")?;
-        self.0.resize_typed(&source, &mut Strided { pixels: dst, at }, &options(filter, Some(crop)))?;
+        self.resizer.resize_typed(&source, &mut Strided { pixels: dst, at }, &options(filter, Some(crop)))?;
         Ok(())
     }
 
@@ -73,9 +76,38 @@ impl Scaler {
         {
             let source = source.image_view::<fir::pixels::U8x3>().ok_or("pixel type")?;
             let mut target = fir::IntoImageViewMut::image_view_mut::<fir::pixels::U8x3>(&mut target).ok_or("pixel type")?;
-            self.0.resize_typed(&source, &mut target, &options(filter, None))?;
+            self.resizer.resize_typed(&source, &mut target, &options(filter, None))?;
         }
         Ok(target.into_vec())
+    }
+
+    /// Scales RGB into a reusable scratch buffer held by this scaler,
+    /// avoiding per-image heap allocation and page faults when the caller
+    /// immediately converts the scaled bytes to `0RGB`.
+    #[inline(never)]
+    pub fn scale_rgb_ref(&mut self, src: &[u8], size: (u32, u32), to: (u32, u32), filter: Filter) -> Result<&[u8]> {
+        let needed = to.0 as usize * to.1 as usize * 3;
+        if self.rgb_buf.len() < needed {
+            self.rgb_buf.resize(needed, 0);
+        }
+        let source = fir::images::ImageRef::new(size.0, size.1, src, fir::PixelType::U8x3)?;
+        let mut target = fir::images::Image::from_slice_u8(to.0, to.1, &mut self.rgb_buf[..needed], fir::PixelType::U8x3)?;
+        {
+            let source = source.image_view::<fir::pixels::U8x3>().ok_or("pixel type")?;
+            let mut target = fir::IntoImageViewMut::image_view_mut::<fir::pixels::U8x3>(&mut target).ok_or("pixel type")?;
+            self.resizer.resize_typed(&source, &mut target, &options(filter, None))?;
+        }
+        Ok(&self.rgb_buf[..needed])
+    }
+
+    /// Releases oversized internal working buffers (e.g. after scaling a 24MP+
+    /// image) so pooled scalers do not hold tens of megabytes idle.
+    #[inline(never)]
+    pub fn release_large_buffers(&mut self) {
+        self.resizer.reset_internal_buffers();
+        if self.rgb_buf.capacity() > (16 << 20) {
+            self.rgb_buf = Vec::new();
+        }
     }
 }
 

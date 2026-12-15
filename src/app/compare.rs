@@ -82,42 +82,45 @@ impl Stats {
     pub fn of(a: &RgbImage, b: &RgbImage) -> Stats {
         use rayon::prelude::*;
         let (w, h) = a.dimensions();
-        let stride = w as usize * 3;
-        let rows: Vec<(Vec<u8>, u64, [u64; 3])> = a
-            .as_raw()
-            .par_chunks(stride.max(1))
-            .zip(b.as_raw().par_chunks(stride.max(1)))
-            .map(|(p, q)| {
-                let mut raw = Vec::with_capacity(w as usize);
-                let (mut squares, mut sums) = (0u64, [0u64; 3]);
-                for (p, q) in p.chunks_exact(3).zip(q.chunks_exact(3)) {
-                    let mut most = 0u8;
-                    for c in 0..3 {
-                        let d = p[c].abs_diff(q[c]);
-                        sums[c] += u64::from(d);
-                        squares += u64::from(d) * u64::from(d);
-                        most = most.max(d);
+        let (wu, hu) = (w as usize, h as usize);
+        let len = wu * hu;
+        let stride = wu * 3;
+        let mut raw = vec![0u8; len];
+        let (squares, sums, counts, most) = if stride > 0 && hu > 0 {
+            raw.par_chunks_exact_mut(wu)
+                .zip(a.as_raw().par_chunks_exact(stride))
+                .zip(b.as_raw().par_chunks_exact(stride))
+                .map(|((out, p), q)| {
+                    let (mut squares, mut sums, mut counts, mut most) = (0u64, [0u64; 3], [0u64; 8], 0u8);
+                    for ((slot, p), q) in out.iter_mut().zip(p.chunks_exact(3)).zip(q.chunks_exact(3)) {
+                        let d0 = p[0].abs_diff(q[0]);
+                        let d1 = p[1].abs_diff(q[1]);
+                        let d2 = p[2].abs_diff(q[2]);
+                        sums[0] += u64::from(d0);
+                        sums[1] += u64::from(d1);
+                        sums[2] += u64::from(d2);
+                        squares += u64::from(d0) * u64::from(d0) + u64::from(d1) * u64::from(d1) + u64::from(d2) * u64::from(d2);
+                        let m = d0.max(d1).max(d2);
+                        *slot = m;
+                        counts[bucket(m)] += 1;
+                        most = most.max(m);
                     }
-                    raw.push(most);
-                }
-                (raw, squares, sums)
-            })
-            .collect();
+                    (squares, sums, counts, most)
+                })
+                .reduce(
+                    || (0u64, [0u64; 3], [0u64; 8], 0u8),
+                    |(s1, a1, c1, m1), (s2, a2, c2, m2)| {
+                        let mut c = [0u64; 8];
+                        for i in 0..8 {
+                            c[i] = c1[i] + c2[i];
+                        }
+                        (s1 + s2, [a1[0] + a2[0], a1[1] + a2[1], a1[2] + a2[2]], c, m1.max(m2))
+                    },
+                )
+        } else {
+            (0, [0; 3], [0; 8], 0)
+        };
         let total = (u64::from(w) * u64::from(h)).max(1);
-        let squares: u64 = rows.iter().map(|(_, s, _)| s).sum();
-        let mut sums = [0u64; 3];
-        for (_, _, s) in &rows {
-            for c in 0..3 {
-                sums[c] += s[c];
-            }
-        }
-        let raw: Vec<u8> = rows.into_iter().flat_map(|(raw, ..)| raw).collect();
-        let mut counts = [0u64; 8];
-        let mut most = 0u8;
-        for value in &raw {
-            counts[bucket(*value)] += 1;
-            most = most.max(*value);
-        }
         let mse = squares as f64 / (total * 3) as f64;
         let psnr = if mse == 0.0 { f64::INFINITY } else { 10.0 * (255.0 * 255.0 / mse).log10() };
         let changed = counts[2..].iter().sum::<u64>() as f64 / total as f64;
@@ -137,10 +140,20 @@ fn hotspots(raw: &[u8], (w, h): (u32, u32)) -> Vec<Hot> {
     let cols = 8u32;
     let rows = ((f64::from(cols) * f64::from(h) / f64::from(w)).round() as u32).clamp(1, 16);
     let mut sums = vec![0u64; (cols * rows) as usize];
+    // Precompute column boundaries to avoid a per-pixel division across 8-24M pixels.
+    let col_bounds: [(usize, usize); 8] = std::array::from_fn(|c| {
+        let x0 = (c as u32 * w / cols) as usize;
+        let x1 = ((c as u32 + 1) * w / cols) as usize;
+        (x0, x1)
+    });
     for (y, line) in raw.chunks_exact(w as usize).enumerate() {
-        let row = (y as u32 * rows / h) * cols;
-        for (x, value) in line.iter().enumerate() {
-            sums[(row + x as u32 * cols / w) as usize] += u64::from(*value);
+        let row_base = ((y as u32 * rows / h) * cols) as usize;
+        for (c, &(x0, x1)) in col_bounds.iter().enumerate() {
+            let mut acc = 0u64;
+            for &v in &line[x0..x1] {
+                acc += u64::from(v);
+            }
+            sums[row_base + c] += acc;
         }
     }
     let tile = |index: usize| {
@@ -784,7 +797,8 @@ impl App {
         // Read, decoded as they are shown, measured and scored, on another
         // thread, each told as it is ready.
         std::thread::spawn(move || {
-            let found = [facts(&jobs[0].0), facts(&jobs[1].0)];
+            let (f0, f1) = rayon::join(|| facts(&jobs[0].0), || facts(&jobs[1].0));
+            let found = [f0, f1];
             // Their sizes as read, a web address's too.
             let first_original = found[0].bytes >= found[1].bytes;
             let _ = proxy.send_event(Event::CompareFacts(ticket, Box::new(found)));
@@ -792,8 +806,15 @@ impl App {
                 let image = crate::decode::open_guarded(path).map_err(|error| format!("{}: {error}", path.display()))?;
                 Ok(convert::flat(&convert::turned(image, *transform)))
             };
-            let images = open(&jobs[0]).and_then(|a| Ok([a, open(&jobs[1])?]));
-            let frames = images.as_ref().map(|[a, b]| [Arc::new(Mips::of(frame_of(a))), Arc::new(Mips::of(frame_of(b)))]).map_err(Clone::clone);
+            let (ra, rb) = rayon::join(|| open(&jobs[0]), || open(&jobs[1]));
+            let images = ra.and_then(|a| Ok([a, rb?]));
+            let frames = images
+                .as_ref()
+                .map(|[a, b]| {
+                    let (ma, mb) = rayon::join(|| Arc::new(Mips::of(frame_of(a))), || Arc::new(Mips::of(frame_of(b))));
+                    [ma, mb]
+                })
+                .map_err(Clone::clone);
             let _ = proxy.send_event(Event::CompareLoaded(ticket, frames));
             let both = images.ok();
             let Some([a, b]) = both else { return };
@@ -1291,7 +1312,7 @@ impl App {
         let small = (px * 11 / 12).max(12);
         let small_line = Text::line_height(small);
         let mut drawn: Vec<(Hit, [i32; 4])> = Vec::new();
-        canvas.fill(0, 0, canvas.width, canvas.height, STAGE_COLOR);
+        ui::fill_all(canvas.all(), STAGE_COLOR);
 
         // With the UI away, the pictures have the whole window.
         if !compare.chrome {
@@ -1774,8 +1795,33 @@ fn draw_pictures(compare: &mut Compare, names: &[String; 2], canvas: &mut Canvas
         Mode::Onion => {
             if let (Some(a), Some(b)) = (first(compare), second(compare)) {
                 let amount = compare.onion * 256 / 100;
-                let mixed: Vec<u32> = a.pixels.iter().zip(&b.pixels).map(|(p, q)| ui::mix(*p, *q, amount)).collect();
-                canvas.paste_from(dest[0], dest[1], dest[2], dest[3], &mixed, a.width as i32);
+                // Blend directly into the canvas without allocating a full-screen temporary Vec.
+                canvas.paste_from(dest[0], dest[1], dest[2], dest[3], &a.pixels, a.width as i32);
+                let (cw, ch) = (canvas.width as usize, canvas.height as usize);
+                let (x0, y0) = (dest[0].max(0) as usize, dest[1].max(0) as usize);
+                let (x1, y1) = ((dest[0] + dest[2]).min(cw as i32).max(0) as usize, (dest[1] + dest[3]).min(ch as i32).max(0) as usize);
+                let bw = b.width as usize;
+                let bh = b.height as usize;
+                if x0 < x1 && y0 < y1 && bw > 0 && bh > 0 {
+                    let sx0 = (x0 as i32 - dest[0]).max(0) as usize;
+                    let sy0 = (y0 as i32 - dest[1]).max(0) as usize;
+                    let span = (x1 - x0).min(bw.saturating_sub(sx0));
+                    let rows = (y1 - y0).min(bh.saturating_sub(sy0));
+                    let pixels = canvas.all();
+                    if span * rows >= (1 << 15) {
+                        use rayon::prelude::*;
+                        pixels[y0 * cw..(y0 + rows) * cw].par_chunks_exact_mut(cw).enumerate().for_each(|(dy, dst_row)| {
+                            let b_row = &b.pixels[(sy0 + dy) * bw + sx0..][..span];
+                            ui::mix_slice(&mut dst_row[x0..x0 + span], b_row, amount);
+                        });
+                    } else {
+                        for dy in 0..rows {
+                            let dst_row = &mut pixels[(y0 + dy) * cw + x0..][..span];
+                            let b_row = &b.pixels[(sy0 + dy) * bw + sx0..][..span];
+                            ui::mix_slice(dst_row, b_row, amount);
+                        }
+                    }
+                }
             }
             tags.extend([(0, false), (1, true)]);
         }
@@ -1799,11 +1845,34 @@ fn draw_pictures(compare: &mut Compare, names: &[String; 2], canvas: &mut Canvas
                 compare.split = ((mouse.0 - f64::from(dest[0])) / f64::from(dest[2].max(1))).clamp(0.0, 1.0);
             }
             let split = dest[0] + (compare.split * f64::from(dest[2])) as i32;
-            if let Some(frame) = second(compare) {
-                blit(canvas, &frame, dest);
-            }
+            let left_w = (split - dest[0]).clamp(0, dest[2]);
             if let Some(frame) = first(compare) {
-                canvas.paste_from(dest[0], dest[1], split - dest[0], dest[3], &frame.pixels, frame.width as i32);
+                if left_w > 0 {
+                    canvas.paste_from(dest[0], dest[1], left_w, dest[3], &frame.pixels, frame.width as i32);
+                }
+            }
+            if let Some(frame) = second(compare) {
+                let right_x = dest[0] + left_w;
+                let right_w = dest[2] - left_w;
+                if right_w > 0 {
+                    let (cw, ch) = (canvas.width as usize, canvas.height as usize);
+                    let (x0, y0) = (right_x.max(0) as usize, dest[1].max(0) as usize);
+                    let (x1, y1) = ((right_x + right_w).min(cw as i32).max(0) as usize, (dest[1] + dest[3]).min(ch as i32).max(0) as usize);
+                    let fw = frame.width as usize;
+                    let fh = frame.height as usize;
+                    if x0 < x1 && y0 < y1 && fw > 0 && fh > 0 {
+                        let sx0 = (x0 as i32 - dest[0]).max(0) as usize;
+                        let sy0 = (y0 as i32 - dest[1]).max(0) as usize;
+                        let span = (x1 - x0).min(fw.saturating_sub(sx0));
+                        let rows = (y1 - y0).min(fh.saturating_sub(sy0));
+                        let pixels = canvas.all();
+                        for dy in 0..rows {
+                            let dst_row = &mut pixels[(y0 + dy) * cw + x0..][..span];
+                            let src_row = &frame.pixels[(sy0 + dy) * fw + sx0..][..span];
+                            dst_row.copy_from_slice(src_row);
+                        }
+                    }
+                }
             }
             canvas.fill(split - 1, dest[1], 2, dest[3], TEXT_COLOR);
             if chrome {

@@ -63,26 +63,28 @@ pub fn version() -> String {
 }
 
 fn main() -> ExitCode {
-    // Started by jog itself to run a video player in a process of its own:
-    // that, and nothing else.
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == mpv::PLAYER_ARG) {
-        let args: Vec<String> = std::env::args().skip(2).collect();
-        return mpv::player_main(&args);
-    }
-    // Started over ssh by a jog on another machine, to make thumbnails of
-    // the files here: that, and nothing else.
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == serve::SERVE_ARG) {
-        return serve::serve_main();
-    }
-    // Asked by another program for a thumbnail (jot's card for a path):
-    // that, and nothing else.
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == thumb::THUMB_ARG) {
-        let args: Vec<String> = std::env::args().skip(2).collect();
-        return thumb::thumb_main(&args);
-    }
-    // Left by a jog that quit, to unmount a host once it has gone unused.
-    if std::env::args_os().nth(1).is_some_and(|arg| arg == remote::LINGER_ARG) {
-        return remote::linger_main(&std::env::args().nth(2).unwrap_or_default());
+    if let Some(first) = std::env::args_os().nth(1) {
+        // Started by jog itself to run a video player in a process of its own:
+        // that, and nothing else.
+        if first == mpv::PLAYER_ARG {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            return mpv::player_main(&args);
+        }
+        // Started over ssh by a jog on another machine, to make thumbnails of
+        // the files here: that, and nothing else.
+        if first == serve::SERVE_ARG {
+            return serve::serve_main();
+        }
+        // Asked by another program for a thumbnail (jot's card for a path):
+        // that, and nothing else.
+        if first == thumb::THUMB_ARG {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            return thumb::thumb_main(&args);
+        }
+        // Left by a jog that quit, to unmount a host once it has gone unused.
+        if first == remote::LINGER_ARG {
+            return remote::linger_main(&std::env::args().nth(2).unwrap_or_default());
+        }
     }
     let mut options = match options::parse(std::env::args_os().skip(1)) {
         Ok(Parsed::Run(options)) => *options,

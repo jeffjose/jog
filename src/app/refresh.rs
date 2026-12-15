@@ -62,15 +62,18 @@ impl App {
             }
             return;
         }
-        // What a triage decided is looked up again for the files as they
-        // are numbered now.
-        self.verdicts.borrow_mut().clear();
         if self.playing.file.is_some() {
             self.look_for_missing();
         }
         let seen: HashSet<&Path> = self.files.iter().map(PathBuf::as_path).collect();
         let fresh: Vec<PathBuf> = listed.iter().filter(|path| !seen.contains(path.as_path())).cloned().collect();
-        let exists = |id: &usize| self.files[*id].exists();
+        // `listed` was just returned from `read_dir`, so any path in `listed`
+        // already exists; only fall back to `stat()` for paths absent from it.
+        let listed_set: HashSet<&Path> = listed.iter().map(PathBuf::as_path).collect();
+        let exists = |id: &usize| {
+            let p = self.files[*id].as_path();
+            listed_set.contains(p) || p.exists()
+        };
         let total = self.filter.as_ref().map_or(&self.list, |(_, all)| all);
         // A playlist keeps what is not there, and says so.
         let playlist = self.playing.file.is_some();
@@ -132,9 +135,14 @@ impl App {
                 ids.reverse();
             }
         };
-        order(&mut self.list, &self.files);
         if let Some((_, all)) = &mut self.filter {
             order(all, &self.files);
+            // Derive `self.list`'s order from `all` instead of running `sort_ids`
+            // (and its metadata syscalls) a second time.
+            let kept: HashSet<usize> = self.list.iter().copied().collect();
+            self.list = all.iter().copied().filter(|id| kept.contains(id)).collect();
+        } else {
+            order(&mut self.list, &self.files);
         }
 
         // Stay on the file that was on view, or where it was if it went.

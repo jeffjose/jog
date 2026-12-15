@@ -45,22 +45,48 @@ const BANDS: &[(u32, u32, u32)] = &[
     (CLIPPED, 256, 0xE5232B),
 ];
 
+const FALSE_LUT: [u32; 256] = {
+    let mut lut = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let l = i as u32;
+        let mut color = l << 16 | l << 8 | l;
+        let mut b = 0;
+        while b < BANDS.len() {
+            if l >= BANDS[b].0 && l < BANDS[b].1 {
+                color = BANDS[b].2;
+                break;
+            }
+            b += 1;
+        }
+        lut[i] = color;
+        i += 1;
+    }
+    lut
+};
+
 /// Draws `checks` over a frame `width` pixels wide, `0RGB` a pixel.
 pub fn apply(pixels: &mut [u32], width: u32, checks: Checks) {
     if !checks.any() || width == 0 {
         return;
     }
     let width = width as usize;
+    let do_fc = checks.false_color;
+    let do_zebra = checks.zebra;
     pixels.par_chunks_mut(width).enumerate().for_each(|(y, row)| {
         for (x, pixel) in row.iter_mut().enumerate() {
-            let (r, g, b) = (*pixel >> 16 & 0xFF, *pixel >> 8 & 0xFF, *pixel & 0xFF);
-            if checks.false_color {
-                *pixel = false_color(r, g, b);
+            let px = *pixel;
+            let (r, g, b) = (px >> 16 & 0xFF, px >> 8 & 0xFF, px & 0xFF);
+            let l = luma(r, g, b);
+            let mut out = px;
+            if do_fc {
+                out = if (px & 0x00FF_FFFF) == 0 { 0 } else { FALSE_LUT[l as usize] };
             }
             // Diagonal stripes, black and white, over what is clipped.
-            if checks.zebra && luma(r, g, b) >= CLIPPED {
-                *pixel = if (x + y) % 8 < 4 { 0x000000 } else { 0xFFFFFF };
+            if do_zebra && l >= CLIPPED {
+                out = if (x + y) & 7 < 4 { 0x000000 } else { 0xFFFFFF };
             }
+            *pixel = out;
         }
     });
 }
@@ -109,15 +135,12 @@ fn luma(r: u32, g: u32, b: u32) -> u32 {
     (r * 218 + g * 732 + b * 74) >> 10
 }
 
+#[cfg(test)]
 fn false_color(r: u32, g: u32, b: u32) -> u32 {
     if r == 0 && g == 0 && b == 0 {
         return 0;
     }
-    let luma = luma(r, g, b);
-    match BANDS.iter().find(|(from, to, _)| (*from..*to).contains(&luma)) {
-        Some((_, _, color)) => *color,
-        None => luma << 16 | luma << 8 | luma,
-    }
+    FALSE_LUT[luma(r, g, b) as usize]
 }
 
 #[cfg(test)]

@@ -78,15 +78,10 @@ fn font_for(look: Look) -> Option<(usize, &'static Font, bool, bool)> {
 
 type Glyph = (Metrics, Vec<u8>);
 
-/// A letter of a font at a size, kept once made.
-fn glyph(key: usize, font: &Font, c: char, px: u32) -> Option<std::sync::Arc<Glyph>> {
+/// Cached glyph map locked once per `draw()` call instead of per character.
+fn glyph_cache() -> &'static Mutex<HashMap<(usize, char, u32), std::sync::Arc<Glyph>>> {
     static MADE: OnceLock<Mutex<HashMap<(usize, char, u32), std::sync::Arc<Glyph>>>> = OnceLock::new();
-    let made = MADE.get_or_init(Default::default);
-    let mut made = made.lock().ok()?;
-    if made.len() > 4096 {
-        made.clear();
-    }
-    Some(made.entry((key, c, px)).or_insert_with(|| std::sync::Arc::new(font.rasterize(c, px as f32))).clone())
+    MADE.get_or_init(Default::default)
 }
 
 /// What is drawn of each letter: the font's, or for one it has not, an
@@ -136,25 +131,48 @@ pub fn draw(pixels: &mut [u32], width: usize, clip: [i32; 4], (x, y): (f32, f32)
             alpha[at] = alpha[at].max(amount.min(255) as u8);
         }
     }
+    let mut cache = glyph_cache().lock().ok();
+    if let Some(made) = cache.as_mut() {
+        if made.len() > 4096 {
+            made.clear();
+        }
+    }
+    let mut utf8_buf = [0u8; 4];
     for c in words.chars().filter(|c| *c != '\u{fe0f}' && *c != '\u{200d}') {
         if is_emoji(font, c) {
             let side = emoji_side(size);
-            if let Some(picture) = crate::annotate::emoji(&c.to_string(), side) {
+            let s = c.encode_utf8(&mut utf8_buf);
+            if let Some(picture) = crate::annotate::emoji(s, side) {
                 let (w, h, source) = &*picture;
                 let top = (y + (line - *h as f32) / 2.0).round() as i32;
-                for row in 0..*h {
-                    for column in 0..*w {
+                let left = pen.round() as i32;
+                let x0 = left.max(clip[0]);
+                let y0 = top.max(clip[1]);
+                let x1 = (left + *w).min(clip[2]);
+                let y1 = (top + *h).min(clip[3]);
+                for py in y0..y1 {
+                    let row = py - top;
+                    for px_i in x0..x1 {
+                        let column = px_i - left;
                         let p = source[(row * w + column) as usize];
                         let a = p >> 24;
-                        put_pixel(pixels, &mut alpha, width, clip, pen.round() as i32 + column, top + row, p & 0xFFFFFF, a + (a >> 7), opacity);
+                        if a > 0 {
+                            let at = py as usize * width + px_i as usize;
+                            let amount = (a + (a >> 7)) * opacity / 256;
+                            pixels[at] = mix(pixels[at], p & 0xFFFFFF, amount);
+                            if let Some(alpha) = alpha.as_deref_mut() {
+                                alpha[at] = alpha[at].max(amount.min(255) as u8);
+                            }
+                        }
                     }
                 }
             }
             pen += side as f32 * 1.08;
             continue;
         }
-        let Some(glyph) = glyph(key, font, c, size as u32) else { continue };
-        let (metrics, coverage) = &*glyph;
+        let Some(made) = cache.as_mut() else { continue };
+        let glyph = made.entry((key, c, size as u32)).or_insert_with(|| std::sync::Arc::new(font.rasterize(c, size)));
+        let (metrics, coverage) = &**glyph;
         let left = pen.round() as i32 + metrics.xmin;
         let top = baseline.round() as i32 - metrics.ymin - metrics.height as i32;
         if extra == 0 && !slanted && metrics.width > 0 && metrics.height > 0 {

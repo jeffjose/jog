@@ -57,6 +57,16 @@ impl<'a> Canvas<'a> {
         self.raw
     }
 
+    /// Whether this canvas is tracking per-pixel opacity.
+    pub fn has_alpha(&self) -> bool {
+        self.alpha.is_some()
+    }
+
+    /// Read-only view of the canvas pixels (does not mark the canvas touched or raw).
+    pub fn pixels(&self) -> &[u32] {
+        self.pixels
+    }
+
     /// The opacity of a rectangle's pixels on the canvas taken `amount`/256
     /// of the way to `to`: set to it, at 256.
     fn alpha_rect(&mut self, x: i32, y: i32, w: i32, h: i32, to: u8, amount: u32) {
@@ -158,9 +168,7 @@ impl<'a> Canvas<'a> {
         let mut rest = was;
         for (row, alpha) in self.rows_and_alpha(x, y, w, h) {
             let n = row.len().min(rest.len());
-            for (pixel, was) in row[..n].iter_mut().zip(rest) {
-                *pixel = mix(*pixel, *was, amount);
-            }
+            mix_slice(&mut row[..n], &rest[..n], amount);
             if let Some(alpha) = alpha {
                 for (a, was) in alpha[..n].iter_mut().zip(rest) {
                     *a = toward(*a, (was >> 24) as u8, amount);
@@ -209,43 +217,79 @@ impl<'a> Canvas<'a> {
     pub fn image_fast(&mut self, frame: &Frame, x: i32, y: i32, w: i32, h: i32) {
         let (sw, sh) = (frame.width as usize, frame.height as usize);
         let (x0, x1) = (x.max(0), (x + w).min(self.width));
-        if w <= 0 || h <= 0 || x0 >= x1 || sw == 0 || sh == 0 || frame.pixels.len() < sw * sh {
+        let (y0, y1) = (y.max(0), (y + h).min(self.height));
+        if w <= 0 || h <= 0 || x0 >= x1 || y0 >= y1 || sw == 0 || sh == 0 || frame.pixels.len() < sw * sh {
             return;
         }
         let larger = w as usize > sw;
-        // For each column drawn, the two source columns it lies between and
-        // how far towards the second, out of 256.
-        let columns: Vec<(usize, usize, u32)> = (x0..x1)
-            .map(|px| {
-                let at = i64::from(px - x) * 256 * sw as i64 / i64::from(w);
-                let first = ((at >> 8) as usize).min(sw - 1);
-                (first, (first + 1).min(sw - 1), if larger { (at & 255) as u32 } else { 0 })
-            })
-            .collect();
         let width = self.width as usize;
-        self.touch(y, y + h);
-        self.alpha_rect(x0, y, x1 - x0, h, 255, 256);
-        self.pixels.par_chunks_exact_mut(width).enumerate().for_each(|(py, row)| {
-            let dy = py as i32 - y;
-            if dy < 0 || dy >= h {
-                return;
-            }
-            let at = i64::from(dy) * 256 * sh as i64 / i64::from(h);
-            let first = ((at >> 8) as usize).min(sh - 1);
-            let upper = &frame.pixels[first * sw..(first + 1) * sw];
-            let out = &mut row[x0 as usize..x1 as usize];
-            if larger {
+        let x0u = x0 as usize;
+        let x1u = x1 as usize;
+        self.touch(y0, y1);
+        self.alpha_rect(x0, y0, x1 - x0, y1 - y0, 255, 256);
+        let slice = &mut self.pixels[y0 as usize * width..y1 as usize * width];
+        let area = (x1u - x0u) * (y1 - y0) as usize;
+        if larger {
+            let columns: Vec<(u32, u32, u32)> = (x0..x1)
+                .map(|px| {
+                    let at = i64::from(px - x) * 256 * sw as i64 / i64::from(w);
+                    let first = ((at >> 8) as usize).min(sw - 1);
+                    (first as u32, (first + 1).min(sw - 1) as u32, (at & 255) as u32)
+                })
+                .collect();
+            let draw_row = |(row_idx, row): (usize, &mut [u32])| {
+                let dy = y0 + row_idx as i32 - y;
+                let at = i64::from(dy) * 256 * sh as i64 / i64::from(h);
+                let first = ((at >> 8) as usize).min(sh - 1);
                 let (second, down) = ((first + 1).min(sh - 1), (at & 255) as u32);
+                let upper = &frame.pixels[first * sw..(first + 1) * sw];
                 let lower = &frame.pixels[second * sw..(second + 1) * sw];
-                for (pixel, &(left, right, across)) in out.iter_mut().zip(&columns) {
-                    *pixel = mix(mix(upper[left], upper[right], across), mix(lower[left], lower[right], across), down);
+                let out = &mut row[x0u..x1u];
+                // SAFETY: `first` and `right` are clamped `< sw == upper.len() == lower.len()`.
+                unsafe {
+                    let uptr = upper.as_ptr();
+                    let lptr = lower.as_ptr();
+                    for (pixel, &(left, right, across)) in out.iter_mut().zip(&columns) {
+                        *pixel = mix(
+                            mix(*uptr.add(left as usize), *uptr.add(right as usize), across),
+                            mix(*lptr.add(left as usize), *lptr.add(right as usize), across),
+                            down,
+                        );
+                    }
                 }
+            };
+            if area >= SHARE {
+                slice.par_chunks_exact_mut(width).enumerate().for_each(draw_row);
             } else {
-                for (pixel, &(left, _, _)) in out.iter_mut().zip(&columns) {
-                    *pixel = upper[left];
-                }
+                slice.chunks_exact_mut(width).enumerate().for_each(draw_row);
             }
-        });
+        } else {
+            let columns: Vec<u32> = (x0..x1)
+                .map(|px| {
+                    let at = i64::from(px - x) * 256 * sw as i64 / i64::from(w);
+                    ((at >> 8) as usize).min(sw - 1) as u32
+                })
+                .collect();
+            let draw_row = |(row_idx, row): (usize, &mut [u32])| {
+                let dy = y0 + row_idx as i32 - y;
+                let at = i64::from(dy) * 256 * sh as i64 / i64::from(h);
+                let first = ((at >> 8) as usize).min(sh - 1);
+                let upper = &frame.pixels[first * sw..(first + 1) * sw];
+                let out = &mut row[x0u..x1u];
+                // SAFETY: `left` is clamped `< sw == upper.len()`.
+                unsafe {
+                    let uptr = upper.as_ptr();
+                    for (pixel, &left) in out.iter_mut().zip(&columns) {
+                        *pixel = *uptr.add(left as usize);
+                    }
+                }
+            };
+            if area >= SHARE {
+                slice.par_chunks_exact_mut(width).enumerate().for_each(draw_row);
+            } else {
+                slice.chunks_exact_mut(width).enumerate().for_each(draw_row);
+            }
+        }
     }
 
     /// Everything on the canvas.
@@ -306,39 +350,73 @@ impl<'a> Canvas<'a> {
         if y0 >= y1 || x0 >= x1 {
             return;
         }
-        let rows = self.pixels[y0 * width..y1 * width].par_chunks_exact_mut(width);
+        let area = (x1 - x0) * (y1 - y0);
         if let Some(alpha) = self.alpha.as_deref_mut() {
-            let arows = alpha[y0 * width..y1 * width].par_chunks_exact_mut(width);
-            rows.zip(arows).enumerate().for_each(|(row, (pixels, alpha_row))| {
+            let work = |(row, (pixels, alpha_row)): (usize, (&mut [u32], &mut [u8]))| {
                 let amounts = amounts(row);
-                for (column, (pixel, a)) in pixels[x0..x1].iter_mut().zip(&mut alpha_row[x0..x1]).enumerate() {
-                    let amt = amounts[column & 3];
-                    *pixel = scale_color(*pixel, amt);
-                    *a = toward(*a, 255, 256 - amt);
+                fade_row_u32(&mut pixels[x0..x1], amounts);
+                for (column, a) in alpha_row[x0..x1].iter_mut().enumerate() {
+                    *a = toward(*a, 255, 256 - amounts[column & 3]);
                 }
+            };
+            if area >= SHARE {
+                let rows = self.pixels[y0 * width..y1 * width].par_chunks_exact_mut(width);
+                let arows = alpha[y0 * width..y1 * width].par_chunks_exact_mut(width);
+                rows.zip(arows).enumerate().for_each(work);
+            } else {
+                let rows = self.pixels[y0 * width..y1 * width].chunks_exact_mut(width);
+                let arows = alpha[y0 * width..y1 * width].chunks_exact_mut(width);
+                rows.zip(arows).enumerate().for_each(work);
+            }
+        } else if area >= SHARE {
+            self.pixels[y0 * width..y1 * width].par_chunks_exact_mut(width).enumerate().for_each(|(row, pixels)| {
+                fade_row_u32(&mut pixels[x0..x1], amounts(row));
             });
         } else {
-            rows.enumerate().for_each(|(row, pixels)| {
-                let amounts = amounts(row);
-                for (column, pixel) in pixels[x0..x1].iter_mut().enumerate() {
-                    *pixel = scale_color(*pixel, amounts[column & 3]);
-                }
+            self.pixels[y0 * width..y1 * width].chunks_exact_mut(width).enumerate().for_each(|(row, pixels)| {
+                fade_row_u32(&mut pixels[x0..x1], amounts(row));
             });
         }
     }
 
     /// Darkens a rectangle, keeping `keep`/256 of the brightness.
     pub fn shade(&mut self, x: i32, y: i32, w: i32, h: i32, keep: u32) {
-        let inv = 256 - keep.min(256);
-        for (row, alpha) in self.rows_and_alpha(x, y, w, h) {
-            for pixel in row.iter_mut() {
-                *pixel = scale_color(*pixel, keep);
-            }
-            if let Some(alpha) = alpha {
-                for a in alpha.iter_mut() {
+        let keep = keep.min(256);
+        let inv = 256 - keep;
+        let (x0, x1) = (x.clamp(0, self.width) as usize, (x + w).clamp(0, self.width) as usize);
+        let (y0, y1) = (y.clamp(0, self.height) as usize, (y + h).clamp(0, self.height) as usize);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        self.touch(y0 as i32, y1 as i32);
+        let width = self.width.max(1) as usize;
+        let area = (x1 - x0) * (y1 - y0);
+        if let Some(alpha) = self.alpha.as_deref_mut() {
+            let work = |(row, arow): (&mut [u32], &mut [u8])| {
+                scale_color_slice(&mut row[x0..x1], keep);
+                for a in &mut arow[x0..x1] {
                     *a = toward(*a, 255, inv);
                 }
+            };
+            if area >= SHARE {
+                self.pixels[y0 * width..y1 * width]
+                    .par_chunks_exact_mut(width)
+                    .zip(alpha[y0 * width..y1 * width].par_chunks_exact_mut(width))
+                    .for_each(work);
+            } else {
+                self.pixels[y0 * width..y1 * width]
+                    .chunks_exact_mut(width)
+                    .zip(alpha[y0 * width..y1 * width].chunks_exact_mut(width))
+                    .for_each(work);
             }
+        } else if area >= SHARE {
+            self.pixels[y0 * width..y1 * width].par_chunks_exact_mut(width).for_each(|row| {
+                scale_color_slice(&mut row[x0..x1], keep);
+            });
+        } else {
+            self.pixels[y0 * width..y1 * width].chunks_exact_mut(width).for_each(|row| {
+                scale_color_slice(&mut row[x0..x1], keep);
+            });
         }
     }
 
@@ -348,6 +426,8 @@ impl<'a> Canvas<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn pill(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32, amount: u32, upto: i32) {
         let radius = f64::from(h) / 2.0;
+        let stride = self.width.max(1) as usize;
+        let amount = amount.min(256);
         for row in 0..h.max(0) {
             let py = y + row;
             if py < 0 || py >= self.height {
@@ -358,11 +438,25 @@ impl<'a> Canvas<'a> {
             let inset = (radius - (radius * radius - from_middle * from_middle).max(0.0).sqrt()).round() as i32;
             let left = (x + inset).max(0);
             let right = (x + w - inset).min(x + upto).min(self.width);
+            if left >= right {
+                continue;
+            }
             self.touch(py, py + 1);
-            for px in left..right {
-                let pixel = &mut self.pixels[(py * self.width + px) as usize];
-                *pixel = mix(*pixel, color, amount);
-                self.alpha_at(px, py, 255, amount);
+            let base = py as usize * stride;
+            let span = base + left as usize..base + right as usize;
+            if amount >= 256 {
+                self.pixels[span.clone()].fill(color);
+            } else {
+                mix_const_slice(&mut self.pixels[span.clone()], color, amount);
+            }
+            if let Some(alpha) = self.alpha.as_deref_mut() {
+                if amount >= 256 {
+                    alpha[span].fill(255);
+                } else {
+                    for a in &mut alpha[span] {
+                        *a = toward(*a, 255, amount);
+                    }
+                }
             }
         }
     }
@@ -440,6 +534,9 @@ impl<'a> Canvas<'a> {
     /// `round_outline`, `amount`/256 opaque.
     #[allow(clippy::too_many_arguments)]
     pub fn round_ring(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, thickness: i32, color: u32, amount: u32) {
+        if w <= 0 || h <= 0 || thickness <= 0 || amount == 0 {
+            return;
+        }
         let band = radius.max(thickness);
         let only = self.band.clone();
         // Between the corners, the ring is only near the top and bottom
@@ -451,7 +548,9 @@ impl<'a> Canvas<'a> {
         let reach = (half_w - corner).min(half_w - t - 0.5);
         let middle = f64::from(x) + half_w;
         let clear = (reach >= 0.0).then(|| ((middle - reach - 0.5).ceil() as i32, (middle + reach - 0.5).floor() as i32 + 1));
-        for py in (y..y + h).filter(|py| only.as_ref().is_none_or(|rows| rows.contains(py))) {
+        let y_start = y.max(0);
+        let y_end = (y + h).min(self.height);
+        for py in (y_start..y_end).filter(|py| only.as_ref().is_none_or(|rows| rows.contains(py))) {
             // Away from the top and bottom only the two sides have any.
             let full = py < y + band || py >= y + h - band;
             let in_from_edge = (f64::from(py - y) + 0.5).min(f64::from(y + h - py) - 0.5);
@@ -460,7 +559,6 @@ impl<'a> Canvas<'a> {
                 (true, _) => [(x, x + w), (0, 0)],
                 (false, _) => [(x, x + thickness), (x + w - thickness, x + w)],
             };
-            let ring = |px: i32| rounded_cover(px, py, x, y, w, h, radius, 0.0) - rounded_cover(px, py, x, y, w, h, radius, t);
             // Out from the middle, the edge's distance grows by at most a
             // pixel a pixel: well inside the ring's inner edge, as many
             // pixels as there is room for are passed over; past its outer
@@ -480,15 +578,27 @@ impl<'a> Canvas<'a> {
                             px += step * ((inner - outside).floor() as i32 + 1);
                             continue;
                         }
-                        self.cover(px, py, color, (ring(px) * f64::from(amount)) as u32);
+                        // When `corner >= t`, the inset SDF equals `outside + t`
+                        // everywhere in this region, avoiding two extra `sqrt`s.
+                        let outer_cov = (0.5 - outside).clamp(0.0, 1.0);
+                        let inner_cov = (0.5 - (outside + t)).clamp(0.0, 1.0);
+                        let cov = outer_cov - inner_cov;
+                        self.cover(px, py, color, (cov * f64::from(amount)) as u32);
                         px += step;
                     }
                 }
                 continue;
             }
             for (from, to) in spans {
-                for px in from..to {
-                    let ring = rounded_cover(px, py, x, y, w, h, radius, 0.0) - rounded_cover(px, py, x, y, w, h, radius, f64::from(thickness));
+                for px in from.max(0)..to.min(self.width) {
+                    let outside = rounded_outside(px, py, x, y, w, h, radius, 0.0);
+                    let outer_cov = (0.5 - outside).clamp(0.0, 1.0);
+                    let inner_cov = if corner >= t {
+                        (0.5 - (outside + t)).clamp(0.0, 1.0)
+                    } else {
+                        rounded_cover(px, py, x, y, w, h, radius, t)
+                    };
+                    let ring = outer_cov - inner_cov;
                     self.cover(px, py, color, (ring * f64::from(amount)) as u32);
                 }
             }
@@ -498,25 +608,64 @@ impl<'a> Canvas<'a> {
     /// A filled rectangle with rounded corners, `amount`/256 opaque.
     #[allow(clippy::too_many_arguments)]
     pub fn round_fill(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32, amount: u32) {
+        if w <= 0 || h <= 0 || amount == 0 {
+            return;
+        }
         let radius = radius.clamp(0, w.min(h) / 2);
+        let amount = amount.min(256);
         let only = self.band.clone();
-        for py in (y..y + h).filter(|py| only.as_ref().is_none_or(|rows| rows.contains(py))) {
+        let stride = self.width.max(1) as usize;
+        let y_start = y.max(0);
+        let y_end = (y + h).min(self.height);
+        for py in (y_start..y_end).filter(|py| only.as_ref().is_none_or(|rows| rows.contains(py))) {
             // Only the ends of the rows at the top and bottom curve; the
             // rest of every row is plain.
             let curved = py < y + radius || py >= y + h - radius;
-            let inset = if curved { radius } else { 0 };
-            for px in (x..x + inset).chain(x + w - inset..x + w) {
-                let cover = rounded_cover(px, py, x, y, w, h, radius, 0.0);
-                self.cover(px, py, color, (cover * f64::from(amount)) as u32);
+            let mut inset = 0;
+            if curved && radius > 0 {
+                // Exploit left-right symmetry: compute cover once per `dx` and
+                // stop early as soon as pixels reach full interior coverage (1.0).
+                let mut dx = 0;
+                while dx < radius {
+                    let cover = rounded_cover(x + dx, py, x, y, w, h, radius, 0.0);
+                    if cover >= 1.0 {
+                        break;
+                    }
+                    let amt = (cover * f64::from(amount)) as u32;
+                    if amt > 0 {
+                        self.cover(x + dx, py, color, amt);
+                        let rx = x + w - 1 - dx;
+                        if rx != x + dx {
+                            self.cover(rx, py, color, amt);
+                        }
+                    }
+                    dx += 1;
+                }
+                inset = dx;
             }
-            for row in self.rows(x + inset, py, w - 2 * inset, 1) {
-                // Opaque, it is a plain fill, much the quicker.
-                match amount >= 256 {
-                    true => row.fill(color),
-                    false => row.iter_mut().for_each(|pixel| *pixel = mix(*pixel, color, amount)),
+            let left = (x + inset).max(0);
+            let right = (x + w - inset).min(self.width);
+            if left < right {
+                self.touch(py, py + 1);
+                let base = py as usize * stride;
+                let span = base + left as usize..base + right as usize;
+                if amount >= 256 {
+                    self.pixels[span.clone()].fill(color);
+                } else if color == 0 {
+                    scale_color_slice(&mut self.pixels[span.clone()], 256 - amount);
+                } else {
+                    mix_const_slice(&mut self.pixels[span.clone()], color, amount);
+                }
+                if let Some(alpha) = self.alpha.as_deref_mut() {
+                    if amount >= 256 {
+                        alpha[span].fill(255);
+                    } else {
+                        for a in &mut alpha[span] {
+                            *a = toward(*a, 255, amount);
+                        }
+                    }
                 }
             }
-            self.alpha_rect(x + inset, py, w - 2 * inset, 1, 255, amount);
         }
     }
 
@@ -528,9 +677,10 @@ impl<'a> Canvas<'a> {
     fn cover_toward(&mut self, x: i32, y: i32, color: u32, amount: u32, to: u8) {
         if amount > 0 && x >= 0 && y >= 0 && x < self.width && y < self.height {
             self.touch(y, y + 1);
+            let amt = amount.min(256);
             let pixel = &mut self.pixels[(y * self.width + x) as usize];
-            *pixel = mix(*pixel, color, amount.min(256));
-            self.alpha_at(x, y, to, amount.min(256));
+            *pixel = if color == 0 { scale_color(*pixel, 256 - amt) } else { mix(*pixel, color, amt) };
+            self.alpha_at(x, y, to, amt);
         }
     }
 
@@ -578,13 +728,13 @@ impl<'a> Canvas<'a> {
         };
         self.touch(y0, y1);
         self.alpha_rect(x0, y0, x1 - x0, y1 - y0, 255, 256);
-        let rows = self.pixels[y0 as usize * width..y1 as usize * width].chunks_exact_mut(width);
+        let slice = &mut self.pixels[y0 as usize * width..y1 as usize * width];
         // A large picture has its rows done each on its own core; a small
         // one is quicker drawn than handed out.
         if (x1 - x0) as usize * (y1 - y0) as usize >= SHARE {
-            rows.collect::<Vec<_>>().into_par_iter().enumerate().for_each(|(row, out)| draw_row(row, out));
+            slice.par_chunks_exact_mut(width).enumerate().for_each(|(row, out)| draw_row(row, out));
         } else {
-            rows.enumerate().for_each(|(row, out)| draw_row(row, out));
+            slice.chunks_exact_mut(width).enumerate().for_each(|(row, out)| draw_row(row, out));
         }
     }
 
@@ -670,12 +820,17 @@ impl<'a> Canvas<'a> {
             }
         };
         let stride = width as usize;
-        let rows = self.pixels[top as usize * stride..bottom as usize * stride].chunks_exact_mut(stride);
+        let slice = &mut self.pixels[top as usize * stride..bottom as usize * stride];
         let area: usize = plans.iter().map(|plan| (plan.x1 - plan.x0) * (plan.y1 - plan.y0) as usize).sum();
         if area >= SHARE {
-            rows.collect::<Vec<_>>().into_par_iter().enumerate().for_each(|(row, out)| draw_row(top + row as i32, out));
+            slice.par_chunks_mut(stride * 8).enumerate().for_each(|(band, chunk)| {
+                let y_base = top + (band * 8) as i32;
+                for (dy, out) in chunk.chunks_exact_mut(stride).enumerate() {
+                    draw_row(y_base + dy as i32, out);
+                }
+            });
         } else {
-            rows.enumerate().for_each(|(row, out)| draw_row(top + row as i32, out));
+            slice.chunks_exact_mut(stride).enumerate().for_each(|(row, out)| draw_row(top + row as i32, out));
         }
     }
 
@@ -739,9 +894,7 @@ impl<'a> Canvas<'a> {
         for blit in &blits {
             self.alpha_rect(blit.x0 as i32, blit.y0, (blit.x1 - blit.x0) as i32, blit.y1 - blit.y0, 255, 256);
         }
-        let rows = self.pixels[top as usize * stride..bottom as usize * stride].par_chunks_exact_mut(stride);
-        rows.enumerate().for_each(|(row, out)| {
-            let py = top + row as i32;
+        let draw_row = |py: i32, out: &mut [u32]| {
             for blit in blits.iter().filter(|blit| (blit.y0..blit.y1).contains(&py)) {
                 if blit.exact {
                     let sy = (py - blit.y) as usize;
@@ -758,7 +911,19 @@ impl<'a> Canvas<'a> {
                     }
                 }
             }
-        });
+        };
+        let slice = &mut self.pixels[top as usize * stride..bottom as usize * stride];
+        let area: usize = blits.iter().map(|b| (b.x1 - b.x0) * (b.y1 - b.y0) as usize).sum();
+        if area >= SHARE {
+            slice.par_chunks_mut(stride * 8).enumerate().for_each(|(band, chunk)| {
+                let y_base = top + (band * 8) as i32;
+                for (dy, out) in chunk.chunks_exact_mut(stride).enumerate() {
+                    draw_row(y_base + dy as i32, out);
+                }
+            });
+        } else {
+            slice.chunks_exact_mut(stride).enumerate().for_each(|(row, out)| draw_row(top + row as i32, out));
+        }
     }
 
     /// Blends an alpha-coverage glyph bitmap onto the canvas, clipping once
@@ -863,14 +1028,196 @@ pub fn mix(a: u32, b: u32, amount: u32) -> u32 {
 /// worked over (128 KiB per chunk for fine work-stealing across hybrid cores).
 const SHARE: usize = 1 << 15;
 
+/// SIMD-accelerated `a[i] = mix(a[i], b[i], amount)` (exact match to `ui::mix`).
+#[inline]
+pub fn mix_slice(dst: &mut [u32], src: &[u32], amount: u32) {
+    let amount = amount.min(256);
+    if amount == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && dst.len() >= 8 {
+            // SAFETY: AVX2 support verified above.
+            unsafe { mix_slice_avx2(dst, src, amount) };
+            return;
+        }
+    }
+    for (pixel, &was) in dst.iter_mut().zip(src) {
+        *pixel = mix(*pixel, was, amount);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mix_slice_avx2(dst: &mut [u32], src: &[u32], amount: u32) {
+    use std::arch::x86_64::*;
+    let n = dst.len().min(src.len());
+    let amt = amount as i16;
+    let inv = (256 - amount) as i16;
+    let v_amt = _mm256_setr_epi16(amt, amt, amt, 0, amt, amt, amt, 0, amt, amt, amt, 0, amt, amt, amt, 0);
+    let v_inv = _mm256_setr_epi16(inv, inv, inv, 0, inv, inv, inv, 0, inv, inv, inv, 0, inv, inv, inv, 0);
+    let dptr = dst.as_mut_ptr();
+    let sptr = src.as_ptr();
+    let simd_end = n & !3;
+    let mut i = 0usize;
+    while i < simd_end {
+        let a8 = _mm_loadu_si128(dptr.add(i).cast::<__m128i>());
+        let b8 = _mm_loadu_si128(sptr.add(i).cast::<__m128i>());
+        let a16 = _mm256_cvtepu8_epi16(a8);
+        let b16 = _mm256_cvtepu8_epi16(b8);
+        let sum = _mm256_add_epi16(_mm256_mullo_epi16(a16, v_inv), _mm256_mullo_epi16(b16, v_amt));
+        let res16 = _mm256_srli_epi16(sum, 8);
+        let out = _mm_packus_epi16(_mm256_castsi256_si128(res16), _mm256_extracti128_si256(res16, 1));
+        _mm_storeu_si128(dptr.add(i).cast::<__m128i>(), out);
+        i += 4;
+    }
+    while i < n {
+        let p = dptr.add(i);
+        *p = mix(*p, *sptr.add(i), amount);
+        i += 1;
+    }
+}
+
+/// SIMD-accelerated `dst[i] = mix(dst[i], color, amount)`.
+#[inline]
+fn mix_const_slice(dst: &mut [u32], color: u32, amount: u32) {
+    let amount = amount.min(256);
+    if amount == 0 {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && dst.len() >= 8 {
+            // SAFETY: AVX2 support verified above.
+            unsafe { mix_const_slice_avx2(dst, color, amount) };
+            return;
+        }
+    }
+    for pixel in dst.iter_mut() {
+        *pixel = mix(*pixel, color, amount);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mix_const_slice_avx2(dst: &mut [u32], color: u32, amount: u32) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let inv = (256 - amount) as i16;
+    let v_inv = _mm256_setr_epi16(inv, inv, inv, 0, inv, inv, inv, 0, inv, inv, inv, 0, inv, inv, inv, 0);
+    let cb = ((color & 0xFF) * amount) as i16;
+    let cg = (((color >> 8) & 0xFF) * amount) as i16;
+    let cr = (((color >> 16) & 0xFF) * amount) as i16;
+    let v_col = _mm256_setr_epi16(cb, cg, cr, 0, cb, cg, cr, 0, cb, cg, cr, 0, cb, cg, cr, 0);
+    let dptr = dst.as_mut_ptr();
+    let simd_end = n & !3;
+    let mut i = 0usize;
+    while i < simd_end {
+        let a8 = _mm_loadu_si128(dptr.add(i).cast::<__m128i>());
+        let a16 = _mm256_cvtepu8_epi16(a8);
+        let sum = _mm256_add_epi16(_mm256_mullo_epi16(a16, v_inv), v_col);
+        let res16 = _mm256_srli_epi16(sum, 8);
+        let out = _mm_packus_epi16(_mm256_castsi256_si128(res16), _mm256_extracti128_si256(res16, 1));
+        _mm_storeu_si128(dptr.add(i).cast::<__m128i>(), out);
+        i += 4;
+    }
+    while i < n {
+        let p = dptr.add(i);
+        *p = mix(*p, color, amount);
+        i += 1;
+    }
+}
+
+/// SIMD-accelerated `dst[i] = scale_color(dst[i], keep)`.
+#[inline]
+pub fn scale_color_slice(dst: &mut [u32], keep: u32) {
+    let keep = keep.min(256);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && dst.len() >= 8 {
+            // SAFETY: AVX2 support verified above.
+            unsafe { scale_color_slice_avx2(dst, keep) };
+            return;
+        }
+    }
+    for pixel in dst.iter_mut() {
+        *pixel = scale_color(*pixel, keep);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scale_color_slice_avx2(dst: &mut [u32], keep: u32) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let k = keep as i16;
+    let v_keep = _mm256_setr_epi16(k, k, k, 0, k, k, k, 0, k, k, k, 0, k, k, k, 0);
+    let dptr = dst.as_mut_ptr();
+    let simd_end = n & !3;
+    let mut i = 0usize;
+    while i < simd_end {
+        let a8 = _mm_loadu_si128(dptr.add(i).cast::<__m128i>());
+        let a16 = _mm256_cvtepu8_epi16(a8);
+        let res16 = _mm256_srli_epi16(_mm256_mullo_epi16(a16, v_keep), 8);
+        let out = _mm_packus_epi16(_mm256_castsi256_si128(res16), _mm256_extracti128_si256(res16, 1));
+        _mm_storeu_si128(dptr.add(i).cast::<__m128i>(), out);
+        i += 4;
+    }
+    while i < n {
+        let p = dptr.add(i);
+        *p = scale_color(*p, keep);
+        i += 1;
+    }
+}
+
+/// SIMD-accelerated 4-pixel Bayer-dithered brightness scaling for `fade_down`.
+#[inline]
+fn fade_row_u32(dst: &mut [u32], amounts: [u32; 4]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && dst.len() >= 8 {
+            // SAFETY: AVX2 support verified above.
+            unsafe { fade_row_u32_avx2(dst, amounts) };
+            return;
+        }
+    }
+    for (column, pixel) in dst.iter_mut().enumerate() {
+        *pixel = scale_color(*pixel, amounts[column & 3]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fade_row_u32_avx2(dst: &mut [u32], amounts: [u32; 4]) {
+    use std::arch::x86_64::*;
+    let n = dst.len();
+    let (a0, a1, a2, a3) = (amounts[0] as i16, amounts[1] as i16, amounts[2] as i16, amounts[3] as i16);
+    let v_amt = _mm256_setr_epi16(a0, a0, a0, 0, a1, a1, a1, 0, a2, a2, a2, 0, a3, a3, a3, 0);
+    let dptr = dst.as_mut_ptr();
+    let simd_end = n & !3;
+    let mut i = 0usize;
+    while i < simd_end {
+        let a8 = _mm_loadu_si128(dptr.add(i).cast::<__m128i>());
+        let a16 = _mm256_cvtepu8_epi16(a8);
+        let res16 = _mm256_srli_epi16(_mm256_mullo_epi16(a16, v_amt), 8);
+        let out = _mm_packus_epi16(_mm256_castsi256_si128(res16), _mm256_extracti128_si256(res16, 1));
+        _mm_storeu_si128(dptr.add(i).cast::<__m128i>(), out);
+        i += 4;
+    }
+    while i < n {
+        let p = dptr.add(i);
+        *p = scale_color(*p, amounts[i & 3]);
+        i += 1;
+    }
+}
+
 /// Lays one whole picture back over another of the same size, `amount`/256
 /// opaque, on every core: at 4K that is eight million pixels a frame.
 pub fn dissolve_all(pixels: &mut [u32], was: &[u32], amount: u32) {
     let amount = amount.min(256);
     pixels.par_chunks_mut(SHARE).zip(was.par_chunks(SHARE)).for_each(|(pixels, was)| {
-        for (pixel, was) in pixels.iter_mut().zip(was) {
-            *pixel = mix(*pixel, *was, amount);
-        }
+        mix_slice(pixels, was, amount);
     });
 }
 
@@ -922,7 +1269,7 @@ pub fn changed(now: &[u32], was: &mut [u32], width: usize, only: Option<&[bool]>
     let looked = |band: usize| only.is_none_or(|rows| rows.iter().skip(band * BAND).take(BAND).any(|row| *row));
     // For each band of rows, the columns between which something changed.
     let scan = |(band, (now, was)): (usize, (&[u32], &mut [u32]))| {
-        if !looked(band) || now == was {
+        if !looked(band) {
             return None;
         }
         let mut span: Option<(usize, usize)> = None;
@@ -936,36 +1283,62 @@ pub fn changed(now: &[u32], was: &mut [u32], width: usize, only: Option<&[bool]>
                     continue;
                 }
             }
-            // Coarse 8-pixel scan before pinpointing exact first/last pixel.
-            let first_chunk = row_now.chunks_exact(8).zip(row_was.chunks_exact(8)).position(|(a, b)| a != b);
-            let first = match first_chunk {
-                Some(c) => c * 8 + row_now[c * 8..c * 8 + 8].iter().zip(&row_was[c * 8..c * 8 + 8]).position(|(a, b)| a != b).unwrap_or(0),
-                None => {
-                    let tail = row_now.len() & !7;
-                    tail + row_now[tail..].iter().zip(&row_was[tail..]).position(|(a, b)| a != b).unwrap_or(0)
+            let cur_left = span.map_or(row_now.len(), |(l, _)| l);
+            let cur_right = span.map_or(0, |(_, r)| r + 1);
+            // Only scan strictly left of `cur_left` to see if `first` extends leftward.
+            let first = if cur_left > 0 {
+                let prefix_now = &row_now[..cur_left];
+                let prefix_was = &row_was[..cur_left];
+                let fc = prefix_now.chunks_exact(8).zip(prefix_was.chunks_exact(8)).position(|(a, b)| a != b);
+                match fc {
+                    Some(c) => c * 8 + prefix_now[c * 8..c * 8 + 8].iter().zip(&prefix_was[c * 8..c * 8 + 8]).position(|(a, b)| a != b).unwrap_or(0),
+                    None => {
+                        let tail = cur_left & !7;
+                        match prefix_now[tail..].iter().zip(&prefix_was[tail..]).position(|(a, b)| a != b) {
+                            Some(off) => tail + off,
+                            None => cur_left,
+                        }
+                    }
                 }
-            };
-            let tail_start = row_now.len() & !7;
-            let last = if row_now[tail_start..] != row_was[tail_start..] {
-                tail_start + row_now[tail_start..].iter().zip(&row_was[tail_start..]).rposition(|(a, b)| a != b).unwrap_or(0)
             } else {
-                let last_chunk = row_now[..tail_start].chunks_exact(8).zip(row_was[..tail_start].chunks_exact(8)).rposition(|(a, b)| a != b);
-                match last_chunk {
-                    Some(c) => c * 8 + row_now[c * 8..c * 8 + 8].iter().zip(&row_was[c * 8..c * 8 + 8]).rposition(|(a, b)| a != b).unwrap_or(0),
-                    None => first,
-                }
+                0
             };
-            row_was[first..=last].copy_from_slice(&row_now[first..=last]);
-            span = Some(span.map_or((first, last), |(left, right)| (left.min(first), right.max(last))));
+            // Only scan strictly right of `cur_right` to see if `last` extends rightward.
+            let last = if cur_right < row_now.len() {
+                let suffix_now = &row_now[cur_right..];
+                let suffix_was = &row_was[cur_right..];
+                let tail_start = suffix_now.len() & !7;
+                if suffix_now[tail_start..] != suffix_was[tail_start..] {
+                    cur_right + tail_start + suffix_now[tail_start..].iter().zip(&suffix_was[tail_start..]).rposition(|(a, b)| a != b).unwrap_or(0)
+                } else if let Some(c) = suffix_now[..tail_start].chunks_exact(8).zip(suffix_was[..tail_start].chunks_exact(8)).rposition(|(a, b)| a != b) {
+                    cur_right + c * 8 + suffix_now[c * 8..c * 8 + 8].iter().zip(&suffix_was[c * 8..c * 8 + 8]).rposition(|(a, b)| a != b).unwrap_or(0)
+                } else if span.is_some() {
+                    cur_right - 1
+                } else {
+                    first
+                }
+            } else {
+                row_now.len() - 1
+            };
+            // If `span` was already wider on both sides, copy the full `[cur_left..cur_right]` (or `[first..=last]`).
+            let copy_l = first.min(cur_left);
+            let copy_r = last.max(cur_right.saturating_sub(1));
+            row_was[copy_l..=copy_r].copy_from_slice(&row_now[copy_l..=copy_r]);
+            span = Some((copy_l, copy_r));
         }
         span
     };
     // A few rows told of are done here: handing them to other cores is
     // a wait for those to be woken, which on a busy machine is the most
-    // of it. The whole window, a band to a core.
-    let bands: Vec<Option<(usize, usize)>> = match only {
-        Some(_) => now.chunks(width * BAND).zip(was.chunks_mut(width * BAND)).enumerate().map(scan).collect(),
-        None => now.par_chunks(width * BAND).zip(was.par_chunks_mut(width * BAND)).enumerate().map(scan).collect(),
+    // of it. When many bands are touched (or the whole window), parallelize.
+    let parallel = match only {
+        None => true,
+        Some(rows) => rows.chunks(BAND).filter(|band| band.iter().any(|&r| r)).count() > 4,
+    };
+    let bands: Vec<Option<(usize, usize)>> = if parallel {
+        now.par_chunks(width * BAND).zip(was.par_chunks_mut(width * BAND)).enumerate().map(scan).collect()
+    } else {
+        now.chunks(width * BAND).zip(was.chunks_mut(width * BAND)).enumerate().map(scan).collect()
     };
     let height = now.len() / width;
     let mut parts: Vec<[u32; 4]> = Vec::new();
@@ -1104,6 +1477,17 @@ impl Text {
         if which == ICONS { px as f32 * 1.15 } else { px as f32 }
     }
 
+    /// The advance width of a single character at `px`, for O(L) clipping.
+    pub fn char_advance(&mut self, c: char, px: u32) -> f32 {
+        if self.loading.is_none() {
+            if let Some((metrics, _)) = self.glyphs.get(&(c, px, self.strong)) {
+                return metrics.advance_width;
+            }
+        }
+        let which = self.font_with(c);
+        self.font(which).map_or(0.0, |font| font.metrics(c, Self::size(which, px)).advance_width)
+    }
+
     pub fn width(&mut self, text: &str, px: u32) -> i32 {
         let mut width = 0.0;
         let poll = self.loading.is_some();
@@ -1135,26 +1519,28 @@ impl Text {
         self.strong = false;
     }
 
-    /// Draws one line of text whose line box has its top-left at `(x, y)`.
-    pub fn draw(&mut self, canvas: &mut Canvas, x: i32, y: i32, px: u32, color: u32, text: &str) {
-        let Some(font) = &self.font else { return };
+    /// Draws one line of text whose line box has its top-left at `(x, y)`
+    /// and returns its advance width (matching `self.width(text, px)`).
+    pub fn draw_measuring(&mut self, canvas: &mut Canvas, x: i32, y: i32, px: u32, color: u32, text: &str) -> i32 {
+        let Some(font) = &self.font else { return 0 };
         let (ascent, descent) = font
             .horizontal_line_metrics(px as f32)
             .map_or((px as f32 * 0.8, px as f32 * -0.2), |m| (m.ascent, m.descent));
         let baseline = y + ((Self::line_height(px) as f32 + ascent + descent) / 2.0).round() as i32;
 
         let mut pen = x as f32;
+        let mut advance = 0.0f32;
         let line_h = Self::line_height(px);
+        let strong = self.strong;
         for c in text.chars() {
-            let key = (c, px, self.strong);
-            let (metrics, coverage) = if self.glyphs.contains_key(&key) {
-                &self.glyphs[&key]
-            } else {
+            let key = (c, px, strong);
+            if !self.glyphs.contains_key(&key) {
                 let which = self.font_with(c);
                 let Some(font) = self.font(which) else { continue };
                 let glyph = font.rasterize(c, Self::size(which, px));
-                self.glyphs.entry(key).or_insert(glyph)
-            };
+                self.glyphs.insert(key, glyph);
+            }
+            let Some((metrics, coverage)) = self.glyphs.get(&key) else { continue };
             let left = pen.round() as i32 + metrics.xmin;
             // An icon sits in the middle of the line, whatever its font
             // takes for a baseline; letters stand on the text's.
@@ -1167,7 +1553,14 @@ impl Text {
                 canvas.blend_glyph(left, top, metrics.width, metrics.height, coverage, color);
             }
             pen += metrics.advance_width;
+            advance += metrics.advance_width;
         }
+        advance.ceil() as i32
+    }
+
+    /// Draws one line of text whose line box has its top-left at `(x, y)`.
+    pub fn draw(&mut self, canvas: &mut Canvas, x: i32, y: i32, px: u32, color: u32, text: &str) {
+        let _ = self.draw_measuring(canvas, x, y, px, color, text);
     }
 }
 
@@ -1324,6 +1717,36 @@ mod ring_tests {
                 Canvas::new(&mut got, 120, 90).round_ring(x, y, w, h, radius, thickness, 0x123456, amount);
                 assert!(want == got, "ring {shape:?} at {amount} drawn differently");
             }
+        }
+    }
+
+    #[test]
+    fn simd_blends_match_scalar_exact() {
+        use super::{fade_row_u32, mix, mix_const_slice, mix_slice, scale_color, scale_color_slice};
+        for len in [0usize, 1, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33] {
+            let a_base: Vec<u32> = (0..len).map(|i| (i as u32).wrapping_mul(0x0103_0711) & 0x00FF_FFFF).collect();
+            let b_base: Vec<u32> = (0..len).map(|i| (i as u32).wrapping_mul(0x0705_0301).wrapping_add(0x1327_3B) & 0x00FF_FFFF).collect();
+            for amount in [0u32, 1, 64, 127, 128, 192, 255, 256] {
+                let mut got = a_base.clone();
+                mix_slice(&mut got, &b_base, amount);
+                let want: Vec<u32> = a_base.iter().zip(&b_base).map(|(&a, &b)| mix(a, b, amount)).collect();
+                assert_eq!(got, want, "mix_slice len={len} amount={amount}");
+
+                let mut got = a_base.clone();
+                mix_const_slice(&mut got, 0xA35C19, amount);
+                let want: Vec<u32> = a_base.iter().map(|&a| mix(a, 0xA35C19, amount)).collect();
+                assert_eq!(got, want, "mix_const_slice len={len} amount={amount}");
+
+                let mut got = a_base.clone();
+                scale_color_slice(&mut got, amount);
+                let want: Vec<u32> = a_base.iter().map(|&a| scale_color(a, amount)).collect();
+                assert_eq!(got, want, "scale_color_slice len={len} amount={amount}");
+            }
+            let mut got = a_base.clone();
+            let amounts = [10u32, 95, 180, 256];
+            fade_row_u32(&mut got, amounts);
+            let want: Vec<u32> = a_base.iter().enumerate().map(|(i, &a)| scale_color(a, amounts[i & 3])).collect();
+            assert_eq!(got, want, "fade_row_u32 len={len}");
         }
     }
 }

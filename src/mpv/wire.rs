@@ -255,14 +255,21 @@ pub fn opened(states: &Mapped) {
 /// likely to be wanted. None only while jog's process copies one out and
 /// the others are being drawn, which with three slots does not happen.
 pub fn claim_to_draw(states: &Mapped) -> Option<usize> {
-    use std::sync::atomic::Ordering::AcqRel;
-    let take = |slot: usize, from: u32| states.slot(slot, STATE).compare_exchange(from, WRITING, AcqRel, std::sync::atomic::Ordering::Acquire).is_ok();
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    let take = |slot: usize, from: u32| states.slot(slot, STATE).compare_exchange(from, WRITING, AcqRel, Acquire).is_ok();
     if let Some(slot) = (0..SLOTS).find(|slot| take(*slot, FREE)) {
         return Some(slot);
     }
-    let mut ready: Vec<usize> = (0..SLOTS).filter(|slot| states.slot(*slot, STATE).load(std::sync::atomic::Ordering::Acquire) == READY).collect();
-    ready.sort_by_key(|slot| states.slot(*slot, COUNT).load(std::sync::atomic::Ordering::Acquire));
-    ready.into_iter().find(|slot| take(*slot, READY))
+    let mut ready = [(0usize, 0u32); SLOTS];
+    let mut n = 0usize;
+    for slot in 0..SLOTS {
+        if states.slot(slot, STATE).load(Acquire) == READY {
+            ready[n] = (slot, states.slot(slot, COUNT).load(Acquire));
+            n += 1;
+        }
+    }
+    ready[..n].sort_unstable_by_key(|&(_, count)| count);
+    ready[..n].iter().map(|&(slot, _)| slot).find(|&slot| take(slot, READY))
 }
 
 /// The player process's side: the slot drawn into, as a whole frame of

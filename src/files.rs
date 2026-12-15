@@ -513,9 +513,14 @@ pub fn scan(args: &[PathBuf], listing: &Listing) -> std::sync::mpsc::Receiver<Ve
 
     // The folders still to read, and how many are being read: when there
     // are none of either, all is listed.
+    let reader_count = if recursive {
+        READERS
+    } else {
+        heap.len().min(READERS)
+    };
     let work = Arc::new((Mutex::new((heap, 0usize)), Condvar::new()));
     let delay = std::env::var("JOG_SCAN_DELAY_MS").ok().and_then(|ms| ms.parse().ok()).map(std::time::Duration::from_millis);
-    for _ in 0..READERS {
+    for _ in 0..reader_count {
         let (work, sender) = (work.clone(), sender.clone());
         std::thread::spawn(move || loop {
             let (lock, wake) = &*work;
@@ -545,11 +550,24 @@ pub fn scan(args: &[PathBuf], listing: &Listing) -> std::sync::mpsc::Receiver<Ve
                 .map(|(at, (path, key))| Found { placed: Placed { rank: [&job.rank[..], &[0, at as u32]].concat(), key, name: name_key(sort, &path) }, path })
                 .collect();
             let sent = found.is_empty() || sender.send(found).is_ok();
+            // Compute directory metadata (`soon`) BEFORE taking the shared
+            // work-queue mutex so 16 reader threads never serialize on stat() syscalls.
+            let next_dirs: Vec<Waiting> = if sent {
+                subdirs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(at, dir)| {
+                        let soon = soon(&dir);
+                        Waiting { dir, rank: [&job.rank[..], &[at as u32 + 1]].concat(), soon }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let Ok(mut state) = lock.lock() else { return };
             if sent {
-                for (at, dir) in subdirs.into_iter().enumerate() {
-                    let soon = soon(&dir);
-                    state.0.push(Waiting { dir, rank: [&job.rank[..], &[at as u32 + 1]].concat(), soon });
+                for waiting in next_dirs {
+                    state.0.push(waiting);
                 }
             } else {
                 // No one is listening any more.
@@ -647,6 +665,34 @@ pub fn first_found(args: &[PathBuf], listing: &Listing) -> (Playlist, Option<Sca
     (Playlist { files, start: 0 }, (!done).then_some(Scan { receiver, known }))
 }
 
+/// Fast single-pass classification of a directory entry's filename extension
+/// without constructing a full `PathBuf` or checking `is_url`.
+#[inline]
+fn classify_file_name(name: &std::ffi::OsStr) -> ExtKind {
+    let bytes = name.as_encoded_bytes();
+    let Some(dot) = bytes.iter().rposition(|&b| b == b'.') else {
+        return ExtKind::Other;
+    };
+    if dot == 0 {
+        return ExtKind::Other;
+    }
+    let ext = &bytes[dot + 1..];
+    match std::str::from_utf8(ext) {
+        Ok(s) => classify_ext(s),
+        Err(_) => ExtKind::Other,
+    }
+}
+
+#[inline]
+fn kind_matches_only(kind: ExtKind, only: Option<Only>) -> bool {
+    kind != ExtKind::Other
+        && match only {
+            None => true,
+            Some(Only::Videos) => kind == ExtKind::Video,
+            Some(Only::Pictures) => kind != ExtKind::Video,
+        }
+}
+
 /// The pictures and videos of one folder in natural order, each with its
 /// time or size if `sort` is by that, and its subfolders in natural order.
 fn read_folder(dir: &Path, recursive: bool, sort: Option<Sort>, only: Option<Only>) -> (Vec<(PathBuf, u64)>, Vec<PathBuf>) {
@@ -655,17 +701,34 @@ fn read_folder(dir: &Path, recursive: bool, sort: Option<Sort>, only: Option<Onl
         return (Vec::new(), Vec::new());
     };
     let (mut files, mut subdirs) = (Vec::new(), Vec::new());
+    let need_stat_key = matches!(sort, Some(Sort::Newest | Sort::Oldest | Sort::Largest | Sort::Smallest));
     for entry in entries.flatten() {
-        let path = entry.path();
-        let kind = entry.file_type().ok();
-        let linked = kind.is_none_or(|kind| kind.is_symlink());
-        let is_dir = if linked { path.is_dir() } else { kind.is_some_and(|kind| kind.is_dir()) };
-        if recursive && is_dir {
-            subdirs.push(path);
-        } else if is_supported(&path) && of_kind(&path, only) {
-            // The listing's own record where it has one, which on a NAS
-            // saves a trip; through a link, the file it leads to.
-            let key = sort_key(sort, || if linked { std::fs::metadata(&path).ok() } else { entry.metadata().ok() });
+        let name = entry.file_name();
+        if recursive {
+            let kind = entry.file_type().ok();
+            let linked = kind.is_none_or(|kind| kind.is_symlink());
+            let is_dir = if linked { entry.path().is_dir() } else { kind.is_some_and(|kind| kind.is_dir()) };
+            if is_dir {
+                subdirs.push(entry.path());
+                continue;
+            }
+            if kind_matches_only(classify_file_name(&name), only) {
+                let path = entry.path();
+                let key = if need_stat_key {
+                    sort_key(sort, || if linked { std::fs::metadata(&path).ok() } else { entry.metadata().ok() })
+                } else {
+                    0
+                };
+                files.push((path, key));
+            }
+        } else if kind_matches_only(classify_file_name(&name), only) {
+            let path = entry.path();
+            let key = if need_stat_key {
+                let linked = entry.file_type().ok().is_none_or(|kind| kind.is_symlink());
+                sort_key(sort, || if linked { std::fs::metadata(&path).ok() } else { entry.metadata().ok() })
+            } else {
+                0
+            };
             files.push((path, key));
         }
     }
@@ -683,18 +746,20 @@ fn list_dir(dir: &Path, recursive: bool, only: Option<Only>, files: &mut Vec<Pat
     let mut images = Vec::new();
     let mut subdirs = Vec::new();
     for entry in entries.flatten() {
-        let path = entry.path();
-        // The directory listing already says what each entry is, which
-        // saves asking the file system again for every file.
-        let is_dir = match entry.file_type() {
-            Ok(kind) if kind.is_symlink() => path.is_dir(),
-            Ok(kind) => kind.is_dir(),
-            Err(_) => path.is_dir(),
-        };
-        if recursive && is_dir {
-            subdirs.push(path);
-        } else if is_supported(&path) && of_kind(&path, only) {
-            images.push(path);
+        let name = entry.file_name();
+        if recursive {
+            let is_dir = match entry.file_type() {
+                Ok(kind) if kind.is_symlink() => entry.path().is_dir(),
+                Ok(kind) => kind.is_dir(),
+                Err(_) => entry.path().is_dir(),
+            };
+            if is_dir {
+                subdirs.push(entry.path());
+                continue;
+            }
+        }
+        if kind_matches_only(classify_file_name(&name), only) {
+            images.push(entry.path());
         }
     }
     images.sort_by(|a, b| natural_cmp_bytes(name_bytes(a), name_bytes(b)));
@@ -749,6 +814,39 @@ pub fn sort_ids(ids: &mut [usize], files: &[PathBuf], sort: Sort) {
                 .then_with(|| natural_cmp_bytes(name_bytes(a_path), name_bytes(b_path)))
         }),
         // By when it was last changed, or by how large it is, either way.
+        // Parallelize metadata syscalls for large lists.
+        Sort::Newest | Sort::Oldest if ids.len() >= 128 => {
+            use rayon::prelude::*;
+            let rev = sort == Sort::Newest;
+            let mut keyed: Vec<(usize, Option<std::time::SystemTime>)> = ids
+                .par_iter()
+                .map(|&id| (id, std::fs::metadata(&files[id]).and_then(|m| m.modified()).ok()))
+                .collect();
+            if rev {
+                keyed.sort_by(|a, b| b.1.cmp(&a.1));
+            } else {
+                keyed.sort_by(|a, b| a.1.cmp(&b.1));
+            }
+            for (slot, (id, _)) in ids.iter_mut().zip(keyed) {
+                *slot = id;
+            }
+        }
+        Sort::Smallest | Sort::Largest if ids.len() >= 128 => {
+            use rayon::prelude::*;
+            let rev = sort == Sort::Largest;
+            let mut keyed: Vec<(usize, u64)> = ids
+                .par_iter()
+                .map(|&id| (id, std::fs::metadata(&files[id]).map_or(0, |m| m.len())))
+                .collect();
+            if rev {
+                keyed.sort_by(|a, b| b.1.cmp(&a.1));
+            } else {
+                keyed.sort_by(|a, b| a.1.cmp(&b.1));
+            }
+            for (slot, (id, _)) in ids.iter_mut().zip(keyed) {
+                *slot = id;
+            }
+        }
         Sort::Newest => ids.sort_by_cached_key(|item| std::cmp::Reverse(std::fs::metadata(path(item)).and_then(|m| m.modified()).ok())),
         Sort::Oldest => ids.sort_by_cached_key(|item| std::fs::metadata(path(item)).and_then(|m| m.modified()).ok()),
         Sort::Smallest => ids.sort_by_cached_key(|item| std::fs::metadata(path(item)).map_or(0, |m| m.len())),

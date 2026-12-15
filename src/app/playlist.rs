@@ -667,7 +667,12 @@ impl App {
         let paths: Vec<(usize, PathBuf)> = self.everything().into_iter().map(|id| (id, self.files[id].clone())).filter(|(_, path)| !files::is_url(path)).collect();
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let gone = paths.into_iter().filter(|(_, path)| !path.exists()).collect();
+            let gone = if paths.len() >= 64 {
+                use rayon::prelude::*;
+                paths.into_par_iter().filter(|(_, path)| !path.exists()).collect()
+            } else {
+                paths.into_iter().filter(|(_, path)| !path.exists()).collect()
+            };
             let _ = proxy.send_event(Event::ListMissing(gone));
         });
     }

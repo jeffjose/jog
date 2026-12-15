@@ -41,7 +41,7 @@ use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::decode::{self, Spec};
@@ -87,6 +87,7 @@ const READY: u8 = 1;
 const DEAD: u8 = 2;
 
 static DEBUG: AtomicBool = AtomicBool::new(false);
+static ANY_HELPER: AtomicBool = AtomicBool::new(false);
 static HELPERS: Mutex<Vec<(String, Arc<Helper>)>> = Mutex::new(Vec::new());
 
 /// Says on the terminal how each helper fares, with `--debug`.
@@ -101,8 +102,39 @@ pub struct Made {
     pub ultra_hdr: bool,
 }
 
+struct RawPicture {
+    format: Option<&'static str>,
+    ultra_hdr: bool,
+    native: (u32, u32),
+    width: u32,
+    height: u32,
+    animated: bool,
+    delays: Vec<Duration>,
+    jpegs: Vec<Vec<u8>>,
+}
+
+impl RawPicture {
+    fn decode(self) -> Result<Made, String> {
+        let mut pictures = Vec::with_capacity(self.jpegs.len());
+        for jpeg in &self.jpegs {
+            let Some(pixels) = unjpeg(jpeg, self.width, self.height) else {
+                return Err("a picture that would not decode".into());
+            };
+            pictures.push(pixels);
+        }
+        if pictures.is_empty() {
+            return Err("a picture that would not decode".into());
+        }
+        let mut pictures = pictures.into_iter();
+        let first = pictures.next().unwrap_or_default();
+        let animation = self.animated.then(|| Animation { frames: pictures.collect(), delays: self.delays });
+        let frame = Frame { width: self.width, height: self.height, native: self.native, pixels: first, animation };
+        Ok(Made { frame, format: self.format, ultra_hdr: self.ultra_hdr })
+    }
+}
+
 enum Reply {
-    Picture(Result<Made, String>),
+    Picture(Result<RawPicture, String>),
     /// What any other kind of request says, as it was sent.
     Bytes(Result<Vec<u8>, String>),
 }
@@ -111,6 +143,8 @@ enum Reply {
 struct Helper {
     host: String,
     state: AtomicU8,
+    state_lock: Mutex<()>,
+    state_wake: Condvar,
     input: Mutex<Option<ChildStdin>>,
     child: Mutex<Option<Child>>,
     waiting: Mutex<HashMap<u64, mpsc::Sender<Reply>>>,
@@ -121,8 +155,13 @@ impl Helper {
     /// Gives up on it: what is waiting is told so, by its sender going,
     /// and goes to the mount.
     fn die(&self, why: &str) {
-        if self.state.swap(DEAD, Ordering::AcqRel) != DEAD && DEBUG.load(Ordering::Relaxed) {
-            eprintln!("jog: no pictures made on {}: {why}; read through the mount", self.host);
+        let was = self.state.swap(DEAD, Ordering::AcqRel);
+        if was != DEAD {
+            let _guard = self.state_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.state_wake.notify_all();
+            if DEBUG.load(Ordering::Relaxed) {
+                eprintln!("jog: no pictures made on {}: {why}; read through the mount", self.host);
+            }
         }
         self.input.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
         if let Some(mut child) = self.child.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take() {
@@ -144,12 +183,15 @@ pub fn start(host: &str, ssh: Vec<String>) {
     let helper = Arc::new(Helper {
         host: host.to_string(),
         state: AtomicU8::new(PROBING),
+        state_lock: Mutex::new(()),
+        state_wake: Condvar::new(),
         input: Mutex::new(None),
         child: Mutex::new(None),
         waiting: Mutex::new(HashMap::new()),
         next: AtomicU64::new(0),
     });
     helpers.push((host.to_string(), helper.clone()));
+    ANY_HELPER.store(true, Ordering::Release);
     drop(helpers);
     std::thread::spawn(move || connect(helper, ssh));
 }
@@ -195,6 +237,10 @@ fn connect(helper: Arc<Helper>, mut ssh: Vec<String>) {
     }
     if helper.state.compare_exchange(PROBING, READY, Ordering::AcqRel, Ordering::Acquire).is_err() {
         return;
+    }
+    {
+        let _guard = helper.state_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        helper.state_wake.notify_all();
     }
     if DEBUG.load(Ordering::Relaxed) {
         eprintln!("jog: pictures made on {}, ready in {:.1?}", helper.host, started.elapsed());
@@ -246,7 +292,7 @@ fn greeting(seen: &[u8]) -> String {
 
 /// Whether this picture of the file would be made over there just now.
 pub fn ready_for(path: &Path, spec: Spec) -> bool {
-    wanted(spec) && helper_for(path).is_some()
+    ANY_HELPER.load(Ordering::Acquire) && wanted(spec) && helper_for(path).is_some()
 }
 
 /// What is made over there: a picture at a size, as any viewer shows it.
@@ -257,6 +303,9 @@ fn wanted(spec: Spec) -> bool {
 }
 
 fn helper_for(path: &Path) -> Option<(Arc<Helper>, PathBuf)> {
+    if !ANY_HELPER.load(Ordering::Acquire) {
+        return None;
+    }
     let (host, there) = crate::remote::split(path)?;
     let helpers = HELPERS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let helper = helpers.iter().find(|(known, _)| *known == host).map(|(_, helper)| helper.clone())?;
@@ -270,22 +319,34 @@ const CONNECTING_WAIT: Duration = Duration::from_millis(1500);
 
 /// Waits, a little, for the host's helper to have connected or failed.
 fn settled(path: &Path) {
+    if !ANY_HELPER.load(Ordering::Acquire) {
+        return;
+    }
     let Some((host, _)) = crate::remote::split(path) else { return };
     let helper = {
         let helpers = HELPERS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         helpers.iter().find(|(known, _)| *known == host).map(|(_, helper)| helper.clone())
     };
     let Some(helper) = helper else { return };
+    if helper.state.load(Ordering::Acquire) != PROBING {
+        return;
+    }
     let until = Instant::now() + CONNECTING_WAIT;
-    while helper.state.load(Ordering::Acquire) == PROBING && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(5));
+    let mut guard = helper.state_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    while helper.state.load(Ordering::Acquire) == PROBING {
+        let Some(left) = until.checked_duration_since(Instant::now()) else { break };
+        let (g, timeout) = helper.state_wake.wait_timeout(guard, left).unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard = g;
+        if timeout.timed_out() {
+            break;
+        }
     }
 }
 
 /// The picture of a file in a mount, made over there. `None` when it can't
 /// be, for now or for good: then it is read through the mount.
 pub fn make_there(path: &Path, spec: Spec, urgent: bool) -> Option<Made> {
-    if !wanted(spec) {
+    if !ANY_HELPER.load(Ordering::Acquire) || !wanted(spec) {
         return None;
     }
     let (width, height) = spec.target?;
@@ -298,13 +359,14 @@ pub fn make_there(path: &Path, spec: Spec, urgent: bool) -> Option<Made> {
     body.push(flags);
     body.extend_from_slice(&spec.background.to_le_bytes());
     let asked = Instant::now();
-    let (host, made) = match ask(path, KIND_PICTURE, body)? {
-        (host, Reply::Picture(Ok(made))) => (host, made),
+    let (host, raw) = match ask(path, KIND_PICTURE, body)? {
+        (host, Reply::Picture(Ok(raw))) => (host, raw),
         // A file it could not read is read here: what this side has, the
         // other may lack (a decoder, a tool), and the error said here is
         // the one meant.
         _ => return None,
     };
+    let made = raw.decode().ok()?;
     if DEBUG.load(Ordering::Relaxed) {
         eprintln!("jog: {:>7.1?} made on {host} at {}×{}{}", asked.elapsed(), made.frame.width, made.frame.height, if urgent { ", on screen" } else { "" });
     }
@@ -346,13 +408,15 @@ fn ask(path: &Path, kind: u8, mut body: Vec<u8>) -> Option<(String, Reply)> {
 /// in a mount and jog is there: ffprobe seeks about a file for what it
 /// says, each seek a round trip through the mount.
 pub fn ffprobe(arguments: &[&str], path: &Path) -> std::io::Result<std::process::Output> {
-    let mut body = (arguments.len() as u32).to_le_bytes().to_vec();
-    for argument in arguments {
-        put_bytes(&mut body, argument.as_bytes());
-    }
-    if let Some((_, Reply::Bytes(Ok(said)))) = ask(path, KIND_PROBE, body) {
-        if let Some(output) = unpack_output(&said) {
-            return Ok(output);
+    if ANY_HELPER.load(Ordering::Acquire) {
+        let mut body = (arguments.len() as u32).to_le_bytes().to_vec();
+        for argument in arguments {
+            put_bytes(&mut body, argument.as_bytes());
+        }
+        if let Some((_, Reply::Bytes(Ok(said)))) = ask(path, KIND_PROBE, body) {
+            if let Some(output) = unpack_output(&said) {
+                return Ok(output);
+            }
         }
     }
     Command::new("ffprobe").args(arguments).arg(path).stdin(Stdio::null()).output()
@@ -360,6 +424,9 @@ pub fn ffprobe(arguments: &[&str], path: &Path) -> std::io::Result<std::process:
 
 /// What `--info` says of a file, as JSON, worked out over there.
 pub fn facts(path: &Path) -> Option<String> {
+    if !ANY_HELPER.load(Ordering::Acquire) {
+        return None;
+    }
     match ask(path, KIND_FACTS, Vec::new())? {
         (_, Reply::Bytes(Ok(json))) => String::from_utf8(json).ok(),
         _ => None,
@@ -405,21 +472,13 @@ fn read_reply(output: &mut impl Read) -> std::io::Result<(u64, Reply)> {
     let (width, height) = (read_u32(output)?, read_u32(output)?);
     let count = read_u32(output)?;
     let animated = read_u8(output)? == 1;
-    let mut pictures = Vec::new();
-    let mut delays = Vec::new();
+    let mut jpegs = Vec::with_capacity(count as usize);
+    let mut delays = Vec::with_capacity(count as usize);
     for _ in 0..count {
         delays.push(Duration::from_millis(u64::from(read_u32(output)?)));
-        let jpeg = read_bytes(output)?;
-        pictures.push(unjpeg(&jpeg, width, height));
+        jpegs.push(read_bytes(output)?);
     }
-    if pictures.is_empty() || pictures.iter().any(Option::is_none) {
-        return Ok((tag, Reply::Picture(Err("a picture that would not decode".into()))));
-    }
-    let mut pictures = pictures.into_iter().flatten();
-    let first = pictures.next().unwrap_or_default();
-    let animation = animated.then(|| Animation { frames: pictures.collect(), delays });
-    let frame = Frame { width, height, native, pixels: first, animation };
-    Ok((tag, Reply::Picture(Ok(Made { frame, format, ultra_hdr }))))
+    Ok((tag, Reply::Picture(Ok(RawPicture { format, ultra_hdr, native, width, height, animated, delays, jpegs }))))
 }
 
 fn unjpeg(bytes: &[u8], width: u32, height: u32) -> Option<Vec<u32>> {
@@ -757,7 +816,7 @@ mod tests {
 
     fn picture(reply: Reply) -> Result<Made, String> {
         match reply {
-            Reply::Picture(made) => made,
+            Reply::Picture(raw) => raw.and_then(RawPicture::decode),
             Reply::Bytes(_) => panic!("not a picture"),
         }
     }

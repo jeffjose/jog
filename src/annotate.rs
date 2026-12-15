@@ -958,6 +958,230 @@ pub fn paint(shapes: &[Shape], pixels: &mut [u32], width: usize, place: Place, c
     }
 }
 
+/// Precomputed trimmed polyline segment for zero-allocation distance evaluation.
+struct PreparedSeg {
+    from: Point,
+    dx: f32,
+    dy: f32,
+    inv_run2: f32,
+    run: f32,
+    s_start: f32,
+}
+
+/// Precomputed geometry for `draw_shape` so per-pixel coverage evaluation does
+/// zero heap allocations and zero redundant `sin_cos`/`path`/`ring` work.
+struct PreparedShape {
+    rotated: bool,
+    cx: f32,
+    cy: f32,
+    sin: f32,
+    cos: f32,
+    kind: PreparedKind,
+}
+
+enum PreparedKind {
+    Rect { cx: f32, cy: f32, hw: f32, hh: f32, rad: f32, filled: bool, half: f32, stroke: f32, dash: PreparedRun },
+    Oval { cx: f32, cy: f32, hw: f32, hh: f32, filled: bool, half: f32, stroke: f32, dash: PreparedRun },
+    Line { dot: Option<Point>, half: f32, heads: [Option<(Point, Point, Point)>; 2], run: PreparedRun },
+    Counter { middle: Point, radius: f32, tail: Option<(Point, Point, Point)> },
+    None,
+}
+
+struct PreparedRun {
+    dash: Dash,
+    half: f32,
+    piece: f32,
+    period: f32,
+    on: f32,
+    segs: Vec<PreparedSeg>,
+}
+
+impl PreparedRun {
+    fn empty() -> Self {
+        Self { dash: Dash::Solid, half: 0.0, piece: 0.5, period: 0.0, on: 0.0, segs: Vec::new() }
+    }
+
+    fn new(path: &[Point], (dash, piece, gap): (Dash, f32, f32), stroke: f32, trim: (f32, f32)) -> Self {
+        let lengths: Vec<f32> = path.windows(2).map(|pair| dist(pair[0], pair[1])).collect();
+        let whole: f32 = lengths.iter().sum();
+        let half = stroke / 2.0;
+        let (first, last) = (trim.0, whole - trim.1);
+        let (piece, gap) = (piece.max(0.5), gap.max(0.5));
+        let (period, on) = match dash {
+            Dash::Solid => (0.0, 0.0),
+            Dash::Dashed => (piece + gap, (piece - stroke).max(0.0)),
+            Dash::Dotted => (piece + gap, 0.0),
+        };
+        let mut segs = Vec::with_capacity(lengths.len());
+        let mut gone = 0.0f32;
+        for (pair, &length) in path.windows(2).zip(&lengths) {
+            let (begins, ends) = (gone, gone + length);
+            gone = ends;
+            if ends <= first || begins >= last || length <= 0.0 {
+                continue;
+            }
+            let at = |s: f32| (pair[0].0 + (pair[1].0 - pair[0].0) * s / length, pair[0].1 + (pair[1].1 - pair[0].1) * s / length);
+            let (s0, s1) = ((first - begins).max(0.0), (last - begins).min(length));
+            let (from, to) = (at(s0), at(s1));
+            let run = (s1 - s0).max(1e-3);
+            segs.push(PreparedSeg {
+                from,
+                dx: to.0 - from.0,
+                dy: to.1 - from.1,
+                inv_run2: 1.0 / (run * run),
+                run,
+                s_start: begins + s0 - first,
+            });
+        }
+        Self { dash, half, piece, period, on, segs }
+    }
+
+    #[inline]
+    fn distance(&self, p: Point) -> f32 {
+        let mut nearest = f32::MAX;
+        for seg in &self.segs {
+            let t = (((p.0 - seg.from.0) * seg.dx + (p.1 - seg.from.1) * seg.dy) * seg.inv_run2).clamp(0.0, 1.0);
+            let fx = seg.from.0 + seg.dx * t;
+            let fy = seg.from.1 + seg.dy * t;
+            let across = ((p.0 - fx) * (p.0 - fx) + (p.1 - fy) * (p.1 - fy)).sqrt();
+            let far = match self.dash {
+                Dash::Solid => across - self.half,
+                Dash::Dotted => {
+                    let s = seg.s_start + t * seg.run;
+                    let into = (s - self.piece / 2.0).rem_euclid(self.period);
+                    across.hypot(into.min(self.period - into)) - self.piece / 2.0
+                }
+                Dash::Dashed => {
+                    let s = seg.s_start + t * seg.run;
+                    let into = (s - self.half).rem_euclid(self.period);
+                    let off = if into <= self.on { 0.0 } else { (into - self.on).min(self.period - into) };
+                    across.hypot(off) - self.half
+                }
+            };
+            if far < nearest {
+                nearest = far;
+            }
+        }
+        nearest
+    }
+}
+
+impl PreparedShape {
+    fn new(shape: &Shape) -> Self {
+        let rotated = shape.angle != 0.0;
+        let (cx, cy) = if rotated { shape.centre() } else { (0.0, 0.0) };
+        let (sin, cos) = if rotated { (-shape.angle).sin_cos() } else { (0.0, 1.0) };
+        let half = shape.stroke / 2.0;
+        let [l, t, r, b] = shape.frame();
+        let (fcx, fcy, hw, hh) = ((l + r) / 2.0, (t + b) / 2.0, (r - l) / 2.0, (b - t) / 2.0);
+        let kind = match shape.tool {
+            Tool::Rect => {
+                let dash = if !shape.filled && shape.dash != Dash::Solid {
+                    PreparedRun::new(&shape.ring(), (shape.dash, shape.dash_length, shape.gap), shape.stroke, (0.0, 0.0))
+                } else {
+                    PreparedRun::empty()
+                };
+                PreparedKind::Rect { cx: fcx, cy: fcy, hw, hh, rad: shape.radius.min(hw).min(hh).max(0.0), filled: shape.filled, half, stroke: shape.stroke, dash }
+            }
+            Tool::Oval => {
+                let dash = if !shape.filled && shape.dash != Dash::Solid {
+                    PreparedRun::new(&shape.ring(), (shape.dash, shape.dash_length, shape.gap), shape.stroke, (0.0, 0.0))
+                } else {
+                    PreparedRun::empty()
+                };
+                PreparedKind::Oval { cx: fcx, cy: fcy, hw, hh, filled: shape.filled, half, stroke: shape.stroke, dash }
+            }
+            Tool::Line | Tool::Arrow => {
+                let path = shape.path();
+                let lengths: Vec<f32> = path.windows(2).map(|pair| dist(pair[0], pair[1])).collect();
+                let whole: f32 = lengths.iter().sum();
+                if whole < 0.5 {
+                    PreparedKind::Line { dot: Some(path[0]), half, heads: [None, None], run: PreparedRun::empty() }
+                } else {
+                    let most = if shape.heads == [true, true] { 0.45 } else { 0.7 };
+                    let head = shape.head().0.min(whole * most);
+                    let wide = head * 0.46;
+                    let mut heads = [None, None];
+                    for (end, &on) in shape.heads.iter().enumerate() {
+                        if !on {
+                            continue;
+                        }
+                        let (tip, back) = if end == 1 { (path[path.len() - 1], along(&path, &lengths, whole - head)) } else { (path[0], along(&path, &lengths, head)) };
+                        let length = dist(tip, back).max(1e-3);
+                        let (dx, dy) = ((tip.0 - back.0) / length, (tip.1 - back.1) / length);
+                        let base = (tip.0 - dx * head, tip.1 - dy * head);
+                        heads[end] = Some((tip, (base.0 - dy * wide, base.1 + dx * wide), (base.0 + dy * wide, base.1 - dx * wide)));
+                    }
+                    let trim = (if shape.heads[0] { head * 0.8 } else { 0.0 }, if shape.heads[1] { head * 0.8 } else { 0.0 });
+                    let run = PreparedRun::new(&path, (shape.dash, shape.dash_length, shape.gap), shape.stroke, trim);
+                    PreparedKind::Line { dot: None, half, heads, run }
+                }
+            }
+            Tool::Counter => {
+                let (middle, radius) = (shape.points[0], shape.counter_radius());
+                let tail = shape.points.get(1).copied().and_then(|tip| {
+                    let length = dist(middle, tip);
+                    (length >= radius * 1.4).then(|| {
+                        let (dx, dy) = ((tip.0 - middle.0) / length, (tip.1 - middle.1) / length);
+                        let wide = radius * 0.55;
+                        (tip, (middle.0 - dy * wide, middle.1 + dx * wide), (middle.0 + dy * wide, middle.1 - dx * wide))
+                    })
+                });
+                PreparedKind::Counter { middle, radius, tail }
+            }
+            _ => PreparedKind::None,
+        };
+        Self { rotated, cx, cy, sin, cos, kind }
+    }
+
+    #[inline]
+    fn distance(&self, raw: Point) -> f32 {
+        let p = if self.rotated {
+            let (dx, dy) = (raw.0 - self.cx, raw.1 - self.cy);
+            (self.cx + dx * self.cos - dy * self.sin, self.cy + dx * self.sin + dy * self.cos)
+        } else {
+            raw
+        };
+        match &self.kind {
+            PreparedKind::Rect { cx, cy, hw, hh, rad, filled, half, stroke, dash } => {
+                let inside = round_box(p.0 - *cx, p.1 - *cy, *hw, *hh, *rad);
+                if *filled {
+                    return inside - *half;
+                }
+                let solid = inside.abs() - *half;
+                if dash.dash == Dash::Solid || solid > *stroke { solid } else { dash.distance(p) }
+            }
+            PreparedKind::Oval { cx, cy, hw, hh, filled, half, stroke, dash } => {
+                let inside = ellipse(p.0 - *cx, p.1 - *cy, *hw, *hh);
+                if *filled {
+                    return inside - *half;
+                }
+                let solid = inside.abs() - *half;
+                if dash.dash == Dash::Solid || solid > *stroke { solid } else { dash.distance(p) }
+            }
+            PreparedKind::Line { dot: Some(pt), half, .. } => dist(p, *pt) - *half,
+            PreparedKind::Line { dot: None, heads, run, .. } => {
+                let mut nearest = run.distance(p);
+                for head in heads.iter().flatten() {
+                    let d = triangle(p, head.0, head.1, head.2) - 0.6;
+                    if d < nearest {
+                        nearest = d;
+                    }
+                }
+                nearest
+            }
+            PreparedKind::Counter { middle, radius, tail } => {
+                let disc = dist(p, *middle) - *radius;
+                match tail {
+                    Some((a, b, c)) => disc.min(triangle(p, *a, *b, *c) - 0.6),
+                    None => disc,
+                }
+            }
+            PreparedKind::None => f32::MAX,
+        }
+    }
+}
+
 fn draw_shape(surface: &mut Surface, shape: &Shape, place: Place, number: usize) {
     let clip = surface.clip;
     let [l, t, r, b] = shape.bounds();
@@ -1002,7 +1226,8 @@ fn draw_shape(surface: &mut Surface, shape: &Shape, place: Place, number: usize)
         }
         Tool::Zoom => draw_zoom(surface, shape, place),
         _ => {
-            let distance = |sx: f32, sy: f32| shape.distance(shape.unturn(place.to_picture((sx, sy))), false) * scale;
+            let prepared = PreparedShape::new(shape);
+            let distance = |sx: f32, sy: f32| prepared.distance(place.to_picture((sx, sy))) * scale;
             let mask = coverage(area, distance);
             blend_mask(surface, area, &mask, shape.color, shape.opacity);
             if shape.tool == Tool::Counter {
@@ -1029,10 +1254,19 @@ fn draw_image(surface: &mut Surface, shape: &Shape, place: Place, area: [i32; 4]
     let (hw, hh) = ((r - l) / 2.0, (b - t) / 2.0);
     let radius = shape.radius.min(hw).min(hh).max(0.0);
     let feather = 1.0 / place.scale;
+    let rotated = shape.angle != 0.0;
+    let (rcx, rcy) = if rotated { shape.centre() } else { (0.0, 0.0) };
+    let (rsin, rcos) = if rotated { (-shape.angle).sin_cos() } else { (0.0, 1.0) };
     let at = |x: i32, y: i32| image.get_pixel(x.clamp(0, iw - 1) as u32, y.clamp(0, ih - 1) as u32).0;
     for y in area[1]..area[3] {
         for x in area[0]..area[2] {
-            let q = shape.unturn(place.to_picture((x as f32 + 0.5, y as f32 + 0.5)));
+            let raw = place.to_picture((x as f32 + 0.5, y as f32 + 0.5));
+            let q = if rotated {
+                let (dx, dy) = (raw.0 - rcx, raw.1 - rcy);
+                (rcx + dx * rcos - dy * rsin, rcy + dx * rsin + dy * rcos)
+            } else {
+                raw
+            };
             // Inside its box, rounded.
             let inside = round_box(q.0 - l - hw, q.1 - t - hh, hw, hh, radius);
             let cover = (0.5 - inside / feather).clamp(0.0, 1.0);
@@ -1581,7 +1815,8 @@ impl ttf_parser::OutlineBuilder for Trace<'_> {
 /// at that size and laid over the ones before; its alpha in the top byte,
 /// its colors as they are. `None` for one the font has no colors for.
 fn twemoji(which: &str, side: u32) -> Option<(i32, i32, Vec<u32>)> {
-    let face = ttf_parser::Face::parse(TWEMOJI, 0).ok()?;
+    static FACE: OnceLock<Option<ttf_parser::Face<'static>>> = OnceLock::new();
+    let face = FACE.get_or_init(|| ttf_parser::Face::parse(TWEMOJI, 0).ok()).as_ref()?;
     let glyph = face.glyph_index(which.chars().next()?)?;
     let mut painted = Layers::default();
     face.paint_color_glyph(glyph, 0, ttf_parser::RgbaColor::new(0, 0, 0, 255), &mut painted)?;
@@ -1607,8 +1842,9 @@ fn twemoji(which: &str, side: u32) -> Option<(i32, i32, Vec<u32>)> {
     // Colors kept weighed by how much of each pixel they cover, as layers
     // are laid one over another; weighed back out at the end.
     let mut sum = vec![[0f32; 4]; side * side];
+    let mut fill = ab_glyph_rasterizer::Rasterizer::new(side, side);
     for (layer, color) in &painted.layers {
-        let mut fill = ab_glyph_rasterizer::Rasterizer::new(side, side);
+        fill.reset(side, side);
         face.outline_glyph(*layer, &mut Trace { fill: &mut fill, at: (0.0, 0.0), start: (0.0, 0.0), fit, left, base })?;
         let opacity = f32::from(color.alpha) / 255.0;
         fill.for_each_pixel(|at, cover| {
@@ -1877,24 +2113,48 @@ fn fill_from_around(pixels: &mut [u32], width: usize, clip: [i32; 4], inside: [i
 /// Darkens everything in `clip` outside the rectangles of `lit`, each with
 /// corners as round as it says.
 fn spotlight(pixels: &mut [u32], width: usize, place: Place, clip: [i32; 4], lit: &[([f32; 4], f32)]) {
-    // Precompute center, half-size, and clamped radius once per box.
-    let screen: Vec<(f32, f32, f32, f32, f32)> = lit
+    // Precompute center, half-size, clamped radius, and outer screen bbox once per box.
+    let screen: Vec<(f32, f32, f32, f32, f32, i32, i32, i32, i32)> = lit
         .iter()
         .map(|([l, t, r, b], radius)| {
             let (sl, st) = place.to_screen((*l, *t));
             let (sr, sb) = place.to_screen((*r, *b));
             let (hw, hh) = ((sr - sl) * 0.5, (sb - st) * 0.5);
             let rad = (radius * place.scale).min(hw).min(hh).max(0.0);
-            ((sl + sr) * 0.5, (st + sb) * 0.5, hw, hh, rad)
+            let (cx, cy) = ((sl + sr) * 0.5, (st + sb) * 0.5);
+            (cx, cy, hw, hh, rad, (sl - 1.5).floor() as i32, (st - 1.5).floor() as i32, (sr + 1.5).ceil() as i32, (sb + 1.5).ceil() as i32)
         })
         .collect();
     let rows = pixels.par_chunks_mut(width).enumerate().skip(clip[1] as usize).take((clip[3] - clip[1]) as usize);
     rows.for_each(|(y, row)| {
+        let yi = y as i32;
+        // Fast path: if this row does not intersect any spotlight's expanded
+        // vertical range, darken the whole span in one SIMD pass.
+        if !screen.iter().any(|&(_, _, _, _, _, _, y0, _, y1)| yi >= y0 && yi <= y1) {
+            crate::ui::scale_color_slice(&mut row[clip[0] as usize..clip[2] as usize], SPOTLIGHT_KEEPS);
+            return;
+        }
         let sy = y as f32 + 0.5;
-        for x in clip[0]..clip[2] {
+        let x_start = clip[0];
+        let x_end = clip[2];
+        // Narrow SDF evaluation to the horizontal union of active boxes on this row.
+        let mut bx0 = x_end;
+        let mut bx1 = x_start;
+        for &(_, _, _, _, _, x0, y0, x1, y1) in &screen {
+            if yi >= y0 && yi <= y1 {
+                bx0 = bx0.min(x0);
+                bx1 = bx1.max(x1);
+            }
+        }
+        let bx0 = bx0.clamp(x_start, x_end);
+        let bx1 = bx1.clamp(bx0, x_end);
+        if bx0 > x_start {
+            crate::ui::scale_color_slice(&mut row[x_start as usize..bx0 as usize], SPOTLIGHT_KEEPS);
+        }
+        for x in bx0..bx1 {
             let sx = x as f32 + 0.5;
             let mut inside = f32::MAX;
-            for &(cx, cy, hw, hh, rad) in &screen {
+            for &(cx, cy, hw, hh, rad, ..) in &screen {
                 let d = round_box(sx - cx, sy - cy, hw, hh, rad);
                 if d < inside {
                     inside = d;
@@ -1905,6 +2165,9 @@ fn spotlight(pixels: &mut [u32], width: usize, place: Place, clip: [i32; 4], lit
                 let pixel = &mut row[x as usize];
                 *pixel = mix(*pixel, 0, ((256 - SPOTLIGHT_KEEPS) as f32 * dark) as u32);
             }
+        }
+        if bx1 < x_end {
+            crate::ui::scale_color_slice(&mut row[bx1 as usize..x_end as usize], SPOTLIGHT_KEEPS);
         }
     });
 }

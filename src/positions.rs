@@ -60,6 +60,9 @@ impl Positions {
 
     /// Where `file` was left, in seconds, if that is known.
     pub fn get(&self, file: &Path) -> Option<f64> {
+        if self.entries.is_empty() {
+            return None;
+        }
         let (path, size) = identify(file)?;
         self.entries.iter().find(|e| e.path == path && e.size == size).map(|e| e.seconds)
     }

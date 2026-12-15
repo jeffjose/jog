@@ -46,12 +46,28 @@ fn lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
 
 fn parse(bytes: &[u8], beside: &Path, cwd: &Path) -> List {
     let mut list = List::default();
-    for line in lines(bytes).take_while(|line| line.starts_with(b"#")) {
-        list.head.push(String::from_utf8_lossy(line).into_owned());
+    let mut named: Vec<&[u8]> = Vec::new();
+    let mut in_head = true;
+    let mut from_here: Vec<&Path> = Vec::new();
+    let mut non_urls = 0usize;
+    for line in lines(bytes) {
+        if line.starts_with(b"#") {
+            if in_head {
+                list.head.push(String::from_utf8_lossy(line).into_owned());
+            }
+            continue;
+        }
+        in_head = false;
+        named.push(line);
+        let path = Path::new(OsStr::from_bytes(line));
+        if is_relative(path) {
+            from_here.push(path);
+            non_urls += 1;
+        } else if !files::is_url(path) {
+            non_urls += 1;
+        }
     }
-    let named = || lines(bytes).filter(|line| !line.starts_with(b"#"));
-    let from_here: Vec<&Path> = named().map(|line| Path::new(OsStr::from_bytes(line))).filter(|path| is_relative(path)).collect();
-    list.relative = from_here.len() * 2 > named().filter(|line| !files::is_url(Path::new(OsStr::from_bytes(line)))).count();
+    list.relative = from_here.len() * 2 > non_urls;
     // A path is from where the list is. One made by `find` and saved
     // elsewhere has them from where jog is started instead: a few are tried.
     let hits = |base: &Path| from_here.iter().take(8).filter(|path| base.join(path).exists()).count();
@@ -59,7 +75,8 @@ fn parse(bytes: &[u8], beside: &Path, cwd: &Path) -> List {
     // In a list on another machine, its paths are that machine's.
     let host = remote::split(beside).map(|(host, _)| host);
     let mut straight = HashMap::new();
-    list.paths = named()
+    list.paths = named
+        .into_iter()
         .map(|line| {
             let path = resolve(line, base, cwd, host.as_deref());
             match path.components().any(|part| part == Component::ParentDir) && !files::is_url(&path) {
@@ -176,8 +193,10 @@ pub fn write(to: &Path, paths: &[PathBuf], head: &[String], relative: bool) -> R
         out.extend_from_slice(line.as_bytes());
         out.push(b'\n');
     }
+    let dir_host = remote::split(&dir).map(|(host, _)| host);
+    let mut straight = HashMap::new();
     for path in paths {
-        let line = written(path, &dir, relative);
+        let line = written_cached(path, &dir, dir_host.as_deref(), relative, &mut straight);
         if line.as_os_str().as_bytes().contains(&b'\n') {
             return Err(Error::other("a name has a line break"));
         }
@@ -201,20 +220,25 @@ pub fn write(to: &Path, paths: &[PathBuf], head: &[String], relative: bool) -> R
 
 /// A path as it goes in a playlist in `dir`: whole, or from there.
 pub fn written(path: &Path, dir: &Path, relative: bool) -> PathBuf {
+    let dir_host = remote::split(dir).map(|(host, _)| host);
+    let mut straight = HashMap::new();
+    written_cached(path, dir, dir_host.as_deref(), relative, &mut straight)
+}
+
+fn written_cached(path: &Path, dir: &Path, dir_host: Option<&str>, relative: bool, straight: &mut HashMap<PathBuf, Option<PathBuf>>) -> PathBuf {
     // A web address, or a path on a machine that is not mounted.
     if files::is_url(path) || path.to_str().is_some_and(remote::is_remote) {
         return path.to_path_buf();
     }
     let mut full = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     if full.components().any(|part| part == Component::ParentDir) {
-        if let (Some(Ok(parent)), Some(name)) = (full.parent().map(Path::canonicalize), full.file_name()) {
-            full = parent.join(name);
-        }
+        full = straighten(&full, straight);
     }
-    if relative && remote::split(&full).map(|(host, _)| host) == remote::split(dir).map(|(host, _)| host) {
+    let full_remote = remote::split(&full);
+    if relative && full_remote.as_ref().map(|(host, _)| host.as_str()) == dir_host {
         return from_dir(&full, dir);
     }
-    match remote::split(&full) {
+    match full_remote {
         Some(_) => PathBuf::from(remote::shown(&full)),
         None => full,
     }

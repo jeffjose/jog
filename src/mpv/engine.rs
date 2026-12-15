@@ -364,12 +364,6 @@ impl Engine {
         Some(self.known.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[index].clone())
     }
 
-    /// Every watched property's last value told of, in `WATCHED`'s order:
-    /// for the player process to pass on to jog's.
-    pub fn known_values(&self) -> Vec<Option<Known>> {
-        self.known.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
-    }
-
     pub fn command(&self, arguments: &[&[u8]]) {
         let owned: Vec<CString> = arguments.iter().map(c_string).collect();
         let mut pointers: Vec<*const c_char> = owned.iter().map(|argument| argument.as_ptr()).collect();
@@ -564,14 +558,31 @@ impl Engine {
         }
     }
 
-    /// Reads the events mpv has queued. Call after `Signal::Events`.
-    pub fn events(&self) -> Vec<PlayerEvent> {
+    /// Reads the events mpv has queued, along with only the watched properties
+    /// whose values changed. Call after `Signal::Events`.
+    pub fn events_with_changes(&self) -> (Vec<PlayerEvent>, Vec<(u8, Option<Known>)>) {
         let mut events = Vec::new();
+        let mut dirty_mask: u64 = 0;
         loop {
             // SAFETY: mpv returns a valid event that lives until the next call.
             let event = unsafe { &*(self.api.wait_event)(self.handle, 0.0) };
             match event.event_id {
-                EVENT_NONE => return events,
+                EVENT_NONE => {
+                    let changed = if dirty_mask == 0 {
+                        Vec::new()
+                    } else {
+                        let known = self.known.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut out = Vec::with_capacity(dirty_mask.count_ones() as usize);
+                        let mut bits = dirty_mask;
+                        while bits != 0 {
+                            let index = bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            out.push((index as u8, known[index].clone()));
+                        }
+                        out
+                    };
+                    return (events, changed);
+                }
                 EVENT_PROPERTY_CHANGE => {
                     let Some(index) = (event.reply_userdata as usize).checked_sub(1).filter(|index| *index < WATCHED.len()) else { continue };
                     // SAFETY: for this event the data is a property record,
@@ -615,6 +626,7 @@ impl Engine {
                     // file being opened, nothing has changed.
                     if known[index] != value {
                         known[index] = value;
+                        dirty_mask |= 1u64 << index;
                         match WATCHED[index] {
                             ("time-pos", ..) => events.push(PlayerEvent::Moved),
                             (_, _, Tell::Loud) => events.push(PlayerEvent::Changed),
@@ -804,11 +816,12 @@ impl Drop for Engine {
 /// in software, said every 300 frames: the part of playback that is the
 /// player's own, beside what jog's window takes.
 fn note_render(took: std::time::Duration, size: (u32, u32)) {
-    use std::sync::Mutex;
-    static TIMES: Mutex<Vec<f64>> = Mutex::new(Vec::new());
-    if std::env::var_os("JOG_FRAMESTATS").is_none() {
+    use std::sync::{Mutex, OnceLock};
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("JOG_FRAMESTATS").is_some()) {
         return;
     }
+    static TIMES: Mutex<Vec<f64>> = Mutex::new(Vec::new());
     let Ok(mut times) = TIMES.lock() else { return };
     times.push(took.as_secs_f64() * 1000.0);
     if times.len() >= 300 {

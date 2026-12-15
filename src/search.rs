@@ -9,11 +9,11 @@ pub struct Query {
 
 enum Term {
     /// The letters appear in this order, not necessarily together.
-    Fuzzy(Vec<char>, String),
+    Fuzzy { letters: Vec<char>, typed: String, finder: memchr::memmem::Finder<'static> },
     /// `^text`: the name starts with this.
     Prefix(String),
     /// `!text`: the name does not contain this.
-    Without(String),
+    Without(memchr::memmem::Finder<'static>),
     /// `is:video` and the like.
     Is(Kind),
     /// `>10mb` or `<1gb`: larger than, or smaller than, this many bytes.
@@ -78,7 +78,7 @@ impl Query {
     }
 
     fn terms(text: &str) -> Vec<Term> {
-        text
+        let mut terms: Vec<Term> = text
             .split_whitespace()
             .filter_map(|word| {
                 let lower = word.to_lowercase();
@@ -109,11 +109,24 @@ impl Query {
                 // A lone `^` or `!` is a term still being typed.
                 (!rest.is_empty()).then(|| match kind {
                     '^' => Term::Prefix(rest),
-                    '!' => Term::Without(rest),
-                    _ => Term::Fuzzy(rest.chars().collect(), rest.to_string()),
+                    '!' => Term::Without(memchr::memmem::Finder::new(rest.as_bytes()).into_owned()),
+                    _ => {
+                        let letters = rest.chars().collect();
+                        let finder = memchr::memmem::Finder::new(rest.as_bytes()).into_owned();
+                        Term::Fuzzy { letters, typed: rest, finder }
+                    }
                 })
             })
-            .collect()
+            .collect();
+        // Evaluate O(1) boolean/prefix/exclusion filters before substring/fuzzy/folder scans.
+        terms.sort_by_key(|t| match t {
+            Term::Is(_) => 0u8,
+            Term::Size { .. } => 1,
+            Term::Prefix(_) => 2,
+            Term::Without(_) => 3,
+            Term::Fuzzy { .. } => 4,
+        });
+        terms
     }
 
     pub fn is_empty(&self) -> bool {
@@ -128,6 +141,16 @@ impl Query {
     /// looking each file up.
     pub fn wants_seen(&self) -> bool {
         self.any_term(|term| matches!(term, Term::Is(Kind::Seen | Kind::Unseen)))
+    }
+
+    /// Whether any term checks a file's triage verdict.
+    pub fn wants_verdict(&self) -> bool {
+        self.any_term(|term| matches!(term, Term::Is(Kind::Kept | Kind::Rejected | Kind::Undecided)))
+    }
+
+    /// Whether any term is a fuzzy text term (where a second loose pass could match).
+    pub fn has_fuzzy(&self) -> bool {
+        self.any_term(|term| matches!(term, Term::Fuzzy { .. }))
     }
 
     /// Whether any term compares sizes, which means looking each file up.
@@ -166,9 +189,11 @@ impl Query {
                 // which counts for less than any match in a name.
                 // Being together as typed, a match in a path is found the first
                 // time through or not at all: not looked for again loosely.
-                Term::Fuzzy(letters, typed) => fuzzy(letters, typed, name, loose).or_else(|| file.folder.filter(|_| !loose).and_then(|folder| in_path(typed, &folder(), name)))?,
+                Term::Fuzzy { letters, typed, finder } => {
+                    fuzzy(letters, typed, finder, name, loose).or_else(|| file.folder.filter(|_| !loose).and_then(|folder| in_path(typed, finder, &folder(), name)))?
+                }
                 Term::Prefix(start) => name.starts_with(start.as_str()).then_some(200)?,
-                Term::Without(part) => (!name.contains(part.as_str())).then_some(0)?,
+                Term::Without(finder) => finder.find(name.as_bytes()).is_none().then_some(0)?,
                 Term::Is(kind) => {
                     let is = match kind {
                         Kind::Video => file.video,
@@ -196,9 +221,9 @@ impl Query {
 /// Scores `letters` found together, as typed, in the path to a file: a
 /// little more where a folder's name begins with them, and always less
 /// than the least match in a name.
-fn in_path(typed: &str, folder: &str, name: &str) -> Option<i32> {
+fn in_path(typed: &str, finder: &memchr::memmem::Finder<'_>, folder: &str, name: &str) -> Option<i32> {
     // Where it is found, and whether a word begins there.
-    let found = |path: &str| path.find(typed).map(|at| path[..at].chars().next_back().is_none_or(|c| !c.is_alphanumeric()));
+    let found = |path: &str| finder.find(path.as_bytes()).map(|at| path[..at].chars().next_back().is_none_or(|c| !c.is_alphanumeric()));
     // In the folder; or, with a slash, across into the name.
     let starts = match found(folder) {
         Some(starts) => starts,
@@ -212,13 +237,13 @@ fn in_path(typed: &str, folder: &str, name: &str) -> Option<i32> {
 /// scattered through it in that order. Runs of adjacent
 /// letters and matches at the start of the name or of a word count for more,
 /// so that the closest names come first.
-fn fuzzy(letters: &[char], typed: &str, name: &str, loose: bool) -> Option<i32> {
+fn fuzzy(letters: &[char], typed: &str, finder: &memchr::memmem::Finder<'_>, name: &str, loose: bool) -> Option<i32> {
     // Fast zero-allocation SIMD substring & byte scan for ASCII strings.
     if name.is_ascii() && typed.is_ascii() {
         let h = name.as_bytes();
         let n = typed.as_bytes();
         let word_start = |at: usize| at == 0 || !h[at - 1].is_ascii_alphanumeric();
-        if let Some(at) = memchr::memmem::find(h, n) {
+        if let Some(at) = finder.find(h) {
             let place = if at == 0 { 60 } else if word_start(at) { 30 } else { 0 };
             return Some(100 + place + 10 * n.len() as i32);
         }
@@ -227,7 +252,7 @@ fn fuzzy(letters: &[char], typed: &str, name: &str, loose: bool) -> Option<i32> 
         }
         let (mut score, mut wanted, mut previous) = (0, 0, None);
         for (at, &b) in h.iter().enumerate() {
-            if wanted < n.len() && b == n[wanted] {
+            if b == n[wanted] {
                 score += 10;
                 if previous == Some(at.wrapping_sub(1)) {
                     score += 15;
@@ -237,14 +262,17 @@ fn fuzzy(letters: &[char], typed: &str, name: &str, loose: bool) -> Option<i32> 
                 }
                 previous = Some(at);
                 wanted += 1;
+                if wanted == n.len() {
+                    return Some(score);
+                }
             }
         }
-        return (wanted == n.len()).then_some(score);
+        return None;
     }
 
     // Non-ASCII fallback: check contiguous substring directly on UTF-8 bytes
-    // before falling back to `Vec<char>` for loose matching.
-    if let Some(byte_at) = name.find(typed) {
+    // before falling back to zero-allocation char iteration for loose matching.
+    if let Some(byte_at) = finder.find(name.as_bytes()) {
         let word_start = byte_at == 0 || !name[..byte_at].chars().next_back().is_some_and(char::is_alphanumeric);
         let place = if byte_at == 0 { 60 } else if word_start { 30 } else { 0 };
         return Some(100 + place + 10 * letters.len() as i32);
@@ -252,23 +280,25 @@ fn fuzzy(letters: &[char], typed: &str, name: &str, loose: bool) -> Option<i32> 
     if !loose {
         return None;
     }
-    let name: Vec<char> = name.chars().collect();
-    let word_start = |at: usize| at == 0 || !name[at - 1].is_alphanumeric();
-    let (mut score, mut wanted, mut previous) = (0, 0, None);
-    for (at, letter) in name.iter().enumerate() {
-        if wanted < letters.len() && *letter == letters[wanted] {
+    let (mut score, mut wanted, mut previous, mut prev_char) = (0, 0, None, None::<char>);
+    for (at, letter) in name.chars().enumerate() {
+        if letter == letters[wanted] {
             score += 10;
             if previous == Some(at.wrapping_sub(1)) {
                 score += 15;
             }
-            if word_start(at) {
+            if prev_char.is_none_or(|c| !c.is_alphanumeric()) {
                 score += 10;
             }
             previous = Some(at);
             wanted += 1;
+            if wanted == letters.len() {
+                return Some(score);
+            }
         }
+        prev_char = Some(letter);
     }
-    (wanted == letters.len()).then_some(score)
+    None
 }
 
 #[cfg(test)]

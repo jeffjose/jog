@@ -80,53 +80,72 @@ pub struct Summary {
 }
 
 pub fn read_summary(path: &Path) -> Result<Summary, String> {
-    use std::io::Read;
+    use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let bytes = file.metadata().map_err(|error| error.to_string())?.len();
-    // 4 KiB holds the headers of nearly every JPEG/PNG/WebP; only read more
-    // when dimensions or JPEG header segments extend past it.
-    let mut head = vec![0u8; (bytes as usize).min(4 << 10)];
+    // Stack buffer for the common 4 KiB header read: zero heap allocation
+    // for every file in `jog --info -r` across thousands of images.
+    let mut stack = [0u8; 4 << 10];
+    let want = (bytes as usize).min(stack.len());
     let mut read = 0;
-    while read < head.len() {
-        match file.read(&mut head[read..]) {
+    while read < want {
+        match file.read(&mut stack[read..want]) {
             Ok(0) => break,
             Ok(n) => read += n,
             Err(error) => return Err(error.to_string()),
         }
     }
-    head.truncate(read);
+    let mut heap: Vec<u8> = Vec::new();
+    let is_jpeg = read >= 2 && stack[0] == 0xFF && stack[1] == 0xD8;
+    // If a JPEG's header segments extend past 4 KiB, read up to 256 KiB from
+    // the already-open file handle BEFORE parsing dimensions or Ultra HDR so
+    // DSLR/phone JPEGs are never double-opened.
+    if is_jpeg && bytes > read as u64 && !jpeg_past_headers(&stack[..read]) {
+        let target = (bytes as usize).min(256 << 10);
+        heap.resize(target, 0);
+        heap[..read].copy_from_slice(&stack[..read]);
+        let mut total = read;
+        while total < target {
+            match file.read(&mut heap[total..target]) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(_) => break,
+            }
+        }
+        heap.truncate(total);
+    }
+    let head: &[u8] = if !heap.is_empty() { &heap } else { &stack[..read] };
 
-    let says = jog_codec::guess(&head);
+    let says = jog_codec::guess(head);
     let mut format = says.map(|format| format!("{format:?}").to_uppercase());
     if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jxl")) {
         format = Some("JPEG XL".into());
     }
-    let size = jog_codec::size(&head).or_else(|| jog_codec::size_of_file(path));
+    let size = jog_codec::size(head).or_else(|| jog_codec::size_of_file(path));
 
-    // Check for Ultra HDR only on JPEGs; read past 64 KiB only when the JPEG
-    // header segments (before SOS 0xFFDA) did not finish inside `head`.
-    let ultra_hdr = if head.starts_with(b"\xFF\xD8") {
-        let maybe_hdr = crate::ultrahdr::is_ultra_hdr(&head) || (bytes > head.len() as u64 && !jpeg_past_headers(&head) && {
-            let mut extra = vec![0u8; (bytes as usize).min(256 << 10) - head.len()];
-            let mut more = 0;
-            while more < extra.len() {
-                match file.read(&mut extra[more..]) {
-                    Ok(0) => break,
-                    Ok(n) => more += n,
-                    Err(_) => break,
+    let ultra_hdr = if is_jpeg && crate::ultrahdr::is_ultra_hdr(head) {
+        if head.len() as u64 == bytes {
+            crate::ultrahdr::find(head).is_some()
+        } else if let Some(range) = crate::ultrahdr::mpf_second(head) {
+            // Seek straight to the MPF gain-map JPEG instead of reading the whole 15 MB photo.
+            let look = range.len().min(256 << 10);
+            let mut gain_head = vec![0u8; look];
+            if file.seek(SeekFrom::Start(range.start as u64)).is_ok() {
+                let mut got = 0;
+                while got < look {
+                    match file.read(&mut gain_head[got..look]) {
+                        Ok(0) => break,
+                        Ok(n) => got += n,
+                        Err(_) => break,
+                    }
                 }
-            }
-            head.extend_from_slice(&extra[..more]);
-            crate::ultrahdr::is_ultra_hdr(&head)
-        });
-        if maybe_hdr {
-            if head.len() as u64 == bytes {
-                crate::ultrahdr::find(&head).is_some()
+                gain_head.truncate(got);
+                gain_head.starts_with(b"\xFF\xD8") && crate::ultrahdr::meta(&gain_head).is_some()
             } else {
-                std::fs::read(path).ok().is_some_and(|all| crate::ultrahdr::find(&all).is_some())
+                false
             }
         } else {
-            false
+            std::fs::read(path).ok().is_some_and(|all| crate::ultrahdr::find(&all).is_some())
         }
     } else {
         false

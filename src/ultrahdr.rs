@@ -95,13 +95,13 @@ pub fn find(bytes: &[u8]) -> Option<(Range<usize>, Meta)> {
 /// Decodes the gain map of an Ultra HDR file, if it is one.
 pub fn gain_map(bytes: &[u8]) -> Option<GainMap> {
     let (range, meta) = find(bytes)?;
-    let image = jog_codec::load_as(&bytes[range], image::ImageFormat::Jpeg).ok()?.to_rgb8();
+    let image = jog_codec::load_as(&bytes[range], image::ImageFormat::Jpeg).ok()?.into_rgb8();
     Some(GainMap { image, meta })
 }
 
 /// The second picture an MPF index lists: in an Ultra HDR file, the gain
 /// map. Its offset counts from the start of the index's own TIFF header.
-fn mpf_second(bytes: &[u8]) -> Option<Range<usize>> {
+pub(crate) fn mpf_second(bytes: &[u8]) -> Option<Range<usize>> {
     let mut at = 2;
     while at + 4 <= bytes.len() && bytes[at] == 0xFF {
         let marker = bytes[at + 1];
@@ -151,8 +151,20 @@ fn after_marker(bytes: &[u8]) -> Option<Range<usize>> {
 
 /// Reads the values that say how to apply a gain map from its XMP, given
 /// as attributes or as elements, one value or one for each channel.
-fn meta(xmp: &[u8]) -> Option<Meta> {
-    let text = String::from_utf8_lossy(xmp);
+pub(crate) fn meta(xmp: &[u8]) -> Option<Meta> {
+    // Narrow to the XMP packet if present so `from_utf8_lossy` doesn't scan
+    // and allocate over 256 KiB of binary JPEG bytes.
+    let slice = match memmem::find(xmp, b"<x:xmpmeta") {
+        Some(start) => {
+            let tail = &xmp[start..];
+            match memmem::find(tail, b"</x:xmpmeta>") {
+                Some(end) => &tail[..end + b"</x:xmpmeta>".len()],
+                None => tail,
+            }
+        }
+        None => xmp,
+    };
+    let text = String::from_utf8_lossy(slice);
     if value(&text, "BaseRenditionIsHDR").is_some_and(|values| values.first().is_some_and(|v| *v != 0.0)) || text.contains("hdrgm:BaseRenditionIsHDR=\"True\"") {
         return None;
     }
@@ -207,26 +219,34 @@ const STEPS: usize = 4096;
 
 /// Cached sRGB -> linear and linear -> sRGB LUTs so Ultra HDR rendering never
 /// recomputes 4,353 `powf` calls per frame.
-fn luts() -> &'static ([f32; 256], Vec<u8>) {
-    static LUTS: std::sync::OnceLock<([f32; 256], Vec<u8>)> = std::sync::OnceLock::new();
+fn luts() -> &'static ([f32; 256], [u8; STEPS + 1]) {
+    static LUTS: std::sync::OnceLock<([f32; 256], [u8; STEPS + 1])> = std::sync::OnceLock::new();
     LUTS.get_or_init(|| {
         let to_linear: [f32; 256] = std::array::from_fn(|value| srgb_to_linear(value as f32 / 255.0));
-        let to_screen: Vec<u8> = (0..=STEPS).map(|step| (linear_to_srgb(step as f32 / STEPS as f32) * 255.0).round() as u8).collect();
+        let to_screen: [u8; STEPS + 1] = std::array::from_fn(|step| (linear_to_srgb(step as f32 / STEPS as f32) * 255.0).round() as u8);
         (to_linear, to_screen)
     })
 }
 
-fn boost_table(meta: &Meta) -> [[f32; 256]; 3] {
-    std::array::from_fn(|channel| {
+fn folded_tables(meta: &Meta, to_linear: &[f32; 256]) -> ([[f32; 256]; 3], [[f32; 256]; 3], [f32; 3]) {
+    let scale = 1.0 / meta.capacity_max.max(meta.max.iter().copied().fold(0.0, f32::max)).exp2();
+    let k = scale * STEPS as f32;
+    let sdr_lin: [[f32; 256]; 3] = std::array::from_fn(|c| {
+        let off = meta.offset_sdr[c];
+        std::array::from_fn(|v| to_linear[v] + off)
+    });
+    let boost_k: [[f32; 256]; 3] = std::array::from_fn(|c| {
         std::array::from_fn(|value| {
             let mut weight = value as f32 / 255.0;
-            if meta.gamma[channel] != 1.0 && meta.gamma[channel] > 0.0 {
-                weight = weight.powf(1.0 / meta.gamma[channel]);
+            if meta.gamma[c] != 1.0 && meta.gamma[c] > 0.0 {
+                weight = weight.powf(1.0 / meta.gamma[c]);
             }
-            let stops = meta.min[channel] * (1.0 - weight) + meta.max[channel] * weight;
-            stops.exp2()
+            let stops = meta.min[c] * (1.0 - weight) + meta.max[c] * weight;
+            stops.exp2() * k
         })
-    })
+    });
+    let off_k = [meta.offset_hdr[0] * k, meta.offset_hdr[1] * k, meta.offset_hdr[2] * k];
+    (sdr_lin, boost_k, off_k)
 }
 
 /// The HDR rendition of a picture, its gain map already the same size, as
@@ -234,31 +254,38 @@ fn boost_table(meta: &Meta) -> [[f32; 256]; 3] {
 /// is meant to have reaches the screen's white and no more.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn compose(sdr: &RgbImage, gain: &RgbImage, meta: &Meta) -> RgbImage {
-    let boost = boost_table(meta);
     let (to_linear, to_screen) = luts();
-    let scale = 1.0 / meta.capacity_max.max(meta.max.iter().copied().fold(0.0, f32::max)).exp2();
+    let (sdr_lin, boost_k, off_k) = folded_tables(meta, to_linear);
     let (width, height) = sdr.dimensions();
     let len = width as usize * height as usize * 3;
     let mut out = Vec::with_capacity(len);
     let spare = &mut out.spare_capacity_mut()[..len];
     let row_bytes = width as usize * 3;
-    let (off_s, off_h) = (meta.offset_sdr, meta.offset_hdr);
     let steps_f = STEPS as f32;
+    let run_row = |((out_row, sdr_row), gain_row): ((&mut [std::mem::MaybeUninit<u8>], &[u8]), &[u8])| {
+        for ((o, s), g) in out_row.chunks_exact_mut(3).zip(sdr_row.chunks_exact(3)).zip(gain_row.chunks_exact(3)) {
+            let r = (sdr_lin[0][s[0] as usize] * boost_k[0][g[0] as usize] - off_k[0]).clamp(0.0, steps_f) as usize;
+            let gr = (sdr_lin[1][s[1] as usize] * boost_k[1][g[1] as usize] - off_k[1]).clamp(0.0, steps_f) as usize;
+            let b = (sdr_lin[2][s[2] as usize] * boost_k[2][g[2] as usize] - off_k[2]).clamp(0.0, steps_f) as usize;
+            o[0].write(to_screen[r]);
+            o[1].write(to_screen[gr]);
+            o[2].write(to_screen[b]);
+        }
+    };
     if row_bytes > 0 {
-        spare
-            .par_chunks_exact_mut(row_bytes)
-            .zip(sdr.as_raw().par_chunks_exact(row_bytes))
-            .zip(gain.as_raw().par_chunks_exact(row_bytes))
-            .for_each(|((out_row, sdr_row), gain_row)| {
-                for ((o, s), g) in out_row.chunks_exact_mut(3).zip(sdr_row.chunks_exact(3)).zip(gain_row.chunks_exact(3)) {
-                    let r = (((to_linear[s[0] as usize] + off_s[0]) * boost[0][g[0] as usize] - off_h[0]) * scale).clamp(0.0, 1.0);
-                    let gr = (((to_linear[s[1] as usize] + off_s[1]) * boost[1][g[1] as usize] - off_h[1]) * scale).clamp(0.0, 1.0);
-                    let b = (((to_linear[s[2] as usize] + off_s[2]) * boost[2][g[2] as usize] - off_h[2]) * scale).clamp(0.0, 1.0);
-                    o[0].write(to_screen[(r * steps_f) as usize]);
-                    o[1].write(to_screen[(gr * steps_f) as usize]);
-                    o[2].write(to_screen[(b * steps_f) as usize]);
-                }
-            });
+        if width as usize * height as usize >= 65_536 {
+            spare
+                .par_chunks_exact_mut(row_bytes)
+                .zip(sdr.as_raw().par_chunks_exact(row_bytes))
+                .zip(gain.as_raw().par_chunks_exact(row_bytes))
+                .for_each(run_row);
+        } else {
+            spare
+                .chunks_exact_mut(row_bytes)
+                .zip(sdr.as_raw().chunks_exact(row_bytes))
+                .zip(gain.as_raw().chunks_exact(row_bytes))
+                .for_each(run_row);
+        }
     }
     // SAFETY: Every byte in `0..len` was written above.
     unsafe { out.set_len(len) };
@@ -268,9 +295,8 @@ pub fn compose(sdr: &RgbImage, gain: &RgbImage, meta: &Meta) -> RgbImage {
 /// Fused Ultra HDR composition straight into `0RGB` `Vec<u32>`, skipping the
 /// intermediate `RgbImage` allocation and `to_pixels` conversion pass.
 pub fn compose_to_pixels(sdr: &RgbImage, gain: &RgbImage, meta: &Meta) -> Vec<u32> {
-    let boost = boost_table(meta);
     let (to_linear, to_screen) = luts();
-    let scale = 1.0 / meta.capacity_max.max(meta.max.iter().copied().fold(0.0, f32::max)).exp2();
+    let (sdr_lin, boost_k, off_k) = folded_tables(meta, to_linear);
     let (width, height) = sdr.dimensions();
     let len = width as usize * height as usize;
     if len == 0 {
@@ -279,23 +305,31 @@ pub fn compose_to_pixels(sdr: &RgbImage, gain: &RgbImage, meta: &Meta) -> Vec<u3
     let mut pixels = Vec::with_capacity(len);
     let spare = &mut pixels.spare_capacity_mut()[..len];
     let w = width as usize;
-    let (off_s, off_h) = (meta.offset_sdr, meta.offset_hdr);
     let steps_f = STEPS as f32;
-    spare
-        .par_chunks_exact_mut(w)
-        .zip(sdr.as_raw().par_chunks_exact(w * 3))
-        .zip(gain.as_raw().par_chunks_exact(w * 3))
-        .for_each(|((out_row, sdr_row), gain_row)| {
-            for ((o, s), g) in out_row.iter_mut().zip(sdr_row.chunks_exact(3)).zip(gain_row.chunks_exact(3)) {
-                let r = (((to_linear[s[0] as usize] + off_s[0]) * boost[0][g[0] as usize] - off_h[0]) * scale).clamp(0.0, 1.0);
-                let gr = (((to_linear[s[1] as usize] + off_s[1]) * boost[1][g[1] as usize] - off_h[1]) * scale).clamp(0.0, 1.0);
-                let b = (((to_linear[s[2] as usize] + off_s[2]) * boost[2][g[2] as usize] - off_h[2]) * scale).clamp(0.0, 1.0);
-                let pr = u32::from(to_screen[(r * steps_f) as usize]);
-                let pg = u32::from(to_screen[(gr * steps_f) as usize]);
-                let pb = u32::from(to_screen[(b * steps_f) as usize]);
-                o.write(pr << 16 | pg << 8 | pb);
-            }
-        });
+    let run_row = |((out_row, sdr_row), gain_row): ((&mut [std::mem::MaybeUninit<u32>], &[u8]), &[u8])| {
+        for ((o, s), g) in out_row.iter_mut().zip(sdr_row.chunks_exact(3)).zip(gain_row.chunks_exact(3)) {
+            let r = (sdr_lin[0][s[0] as usize] * boost_k[0][g[0] as usize] - off_k[0]).clamp(0.0, steps_f) as usize;
+            let gr = (sdr_lin[1][s[1] as usize] * boost_k[1][g[1] as usize] - off_k[1]).clamp(0.0, steps_f) as usize;
+            let b = (sdr_lin[2][s[2] as usize] * boost_k[2][g[2] as usize] - off_k[2]).clamp(0.0, steps_f) as usize;
+            let pr = u32::from(to_screen[r]);
+            let pg = u32::from(to_screen[gr]);
+            let pb = u32::from(to_screen[b]);
+            o.write(pr << 16 | pg << 8 | pb);
+        }
+    };
+    if len >= 65_536 {
+        spare
+            .par_chunks_exact_mut(w)
+            .zip(sdr.as_raw().par_chunks_exact(w * 3))
+            .zip(gain.as_raw().par_chunks_exact(w * 3))
+            .for_each(run_row);
+    } else {
+        spare
+            .chunks_exact_mut(w)
+            .zip(sdr.as_raw().chunks_exact(w * 3))
+            .zip(gain.as_raw().chunks_exact(w * 3))
+            .for_each(run_row);
+    }
     // SAFETY: Every pixel in `0..len` was written above.
     unsafe { pixels.set_len(len) };
     pixels

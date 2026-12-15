@@ -29,6 +29,8 @@ pub struct Layer {
     white_for: Option<[i32; 4]>,
     /// The picture last sent, to leave it be when unchanged.
     sent: Option<Picture>,
+    /// Reusable pixel scratch buffer so unchanged frames never allocate a fresh `Vec<u32>`.
+    scratch: Vec<u32>,
     /// How opaque each pixel drawn over the video is, kept as it is drawn:
     /// nothing all over between drawings.
     alpha: Vec<u8>,
@@ -128,7 +130,8 @@ impl App {
             }
         }
         let opacity = if kept { Opacity::Kept(&alpha) } else { Opacity::White(&white) };
-        let picture = picture_of(pixels, opacity, window.0 as usize, place, &drawn);
+        let scratch = std::mem::take(&mut self.video_layer.scratch);
+        let mut picture = picture_of(pixels, opacity, window.0 as usize, place, &drawn, scratch);
         for (row, _) in alpha.chunks_exact_mut(window.0 as usize).zip(&drawn).filter(|(_, drawn)| **drawn) {
             row.fill(0);
         }
@@ -152,15 +155,22 @@ impl App {
         self.video_layer.white = white;
         let unchanged = self.video_layer.sent.as_ref().map_or(picture.parts.is_empty(), |sent| *sent == picture);
         if unchanged && !self.video_layer.due {
+            self.video_layer.scratch = picture.pixels;
             return;
         }
-        let Some(player) = &self.player else { return };
+        let Some(player) = &self.player else {
+            self.video_layer.scratch = picture.pixels;
+            return;
+        };
         let sent = player.overlay(&picture.pixels, &picture.parts);
         // Not taken: tried again at the next drawing, soon.
         self.video_layer.due = !sent;
         if sent {
-            self.video_layer.sent = Some(picture);
+            if let Some(old) = self.video_layer.sent.replace(picture) {
+                self.video_layer.scratch = old.pixels;
+            }
         } else {
+            self.video_layer.scratch = std::mem::take(&mut picture.pixels);
             self.redraw();
         }
     }
@@ -194,25 +204,6 @@ impl Opacity<'_> {
         }
     }
 
-    /// Whether nothing was drawn in the `len` pixels from `at`: black as
-    /// it was, and white too, or nothing opaque. Uses word-wide scans so
-    /// untouched rows skip 8 bytes / 2 pixels per step.
-    fn untouched(self, black: &[u32], at: usize, len: usize) -> bool {
-        match self {
-            Opacity::White(white) => {
-                black.iter().all(|&pixel| pixel == 0)
-                    && white[at..at + len].iter().all(|&pixel| pixel == 0xFFFFFF)
-            }
-            Opacity::Kept(alpha) => {
-                let slice = &alpha[at..at + len];
-                let chunks = slice.chunks_exact(8);
-                let rem = chunks.remainder();
-                chunks.into_iter().all(|c| u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) == 0)
-                    && rem.iter().all(|&a| a == 0)
-            }
-        }
-    }
-
     /// Finds the first and exclusive-last non-transparent column in `0..w`, or `None`.
     fn span(self, black: &[u32], at: usize, w: usize) -> Option<(usize, usize)> {
         match self {
@@ -235,12 +226,10 @@ impl Opacity<'_> {
                 };
                 Some((first, last + 1))
             }
-            Opacity::White(_) => {
-                if self.untouched(black, at, w) {
-                    return None;
-                }
-                let first = (0..w).find(|&x| self.at(black[x], at + x) > 0)?;
-                let last = (first..w).rev().find(|&x| self.at(black[x], at + x) > 0).unwrap_or(first);
+            Opacity::White(white) => {
+                let wslice = &white[at..at + w];
+                let first = (0..w).find(|&x| (black[x] != 0 || wslice[x] != 0xFFFFFF) && self.at(black[x], at + x) > 0)?;
+                let last = (first..w).rev().find(|&x| (black[x] != 0 || wslice[x] != 0xFFFFFF) && self.at(black[x], at + x) > 0).unwrap_or(first);
                 Some((first, last + 1))
             }
         }
@@ -253,7 +242,7 @@ impl Opacity<'_> {
 /// cut to its width, premultiplied BGRA, and where each goes in the part.
 /// Only the window's rows flagged as `drawn` in are looked at: nothing is
 /// in the rest.
-fn picture_of(black: &[u32], opacity: Opacity, width: usize, [left, top, w, h]: [i32; 4], drawn: &[bool]) -> Picture {
+fn picture_of(black: &[u32], opacity: Opacity, width: usize, [left, top, w, h]: [i32; 4], drawn: &[bool], mut pixels: Vec<u32>) -> Picture {
     use rayon::prelude::*;
     let (left, top, w, h) = (left as usize, top as usize, w.max(0) as usize, h.max(0) as usize);
     // Where a row of the part begins in the window, and its black pixels.
@@ -283,7 +272,9 @@ fn picture_of(black: &[u32], opacity: Opacity, width: usize, [left, top, w, h]: 
         let (y0, y1) = (parts[0][1], parts[parts.len() - 1][1] + parts[parts.len() - 1][3]);
         parts = vec![[x0, y0, x1 - x0, y1 - y0]];
     }
-    let mut pixels = vec![0u32; parts.iter().map(|[_, _, w, h]| (*w * *h) as usize).sum()];
+    let needed: usize = parts.iter().map(|[_, _, w, h]| (*w * *h) as usize).sum();
+    pixels.clear();
+    pixels.resize(needed, 0);
     let mut rest = pixels.as_mut_slice();
     for [x0, y0, cw, ch] in &parts {
         let (band, after) = rest.split_at_mut((*cw * *ch) as usize);
@@ -376,7 +367,7 @@ mod tests {
             pixels
         };
         let (black, white) = (draw(0), draw(0xFFFFFF));
-        let picture = picture_of(&black, Opacity::White(&white), width, [0, 0, 4, 2], &[true; 2]);
+        let picture = picture_of(&black, Opacity::White(&white), width, [0, 0, 4, 2], &[true; 2], Vec::new());
         // Cut down to the second row, from its second pixel.
         assert_eq!(picture.parts, [[1, 1, 3, 1]]);
         let a = |p: u32| p >> 24;
@@ -384,7 +375,7 @@ mod tests {
         assert!((127..=129).contains(&a(picture.pixels[1])) && (picture.pixels[1] & 0xFF) == a(picture.pixels[1]));
         assert!((63..=65).contains(&a(picture.pixels[2])) && (picture.pixels[2] >> 16 & 0xFF) == 0);
         // Nothing drawn is nothing to show.
-        assert!(picture_of(&draw(0)[..4], Opacity::White(&draw(0xFFFFFF)[..4]), width, [0, 0, 4, 1], &[true]).parts.is_empty());
+        assert!(picture_of(&draw(0)[..4], Opacity::White(&draw(0xFFFFFF)[..4]), width, [0, 0, 4, 1], &[true], Vec::new()).parts.is_empty());
     }
 
     #[test]
@@ -397,11 +388,11 @@ mod tests {
             black[row * 4 + 1] = 0xFF0000;
         }
         let white = white_of(&black);
-        assert_eq!(picture_of(&black, Opacity::White(&white), 4, [0, 0, 4, 4], &[false, true, true, false]).parts, [[1, 1, 1, 2]]);
-        assert_eq!(picture_of(&black, Opacity::White(&white), 4, [0, 0, 4, 4], &[true; 4]).parts, [[1, 0, 1, 4]]);
+        assert_eq!(picture_of(&black, Opacity::White(&white), 4, [0, 0, 4, 4], &[false, true, true, false], Vec::new()).parts, [[1, 1, 1, 2]]);
+        assert_eq!(picture_of(&black, Opacity::White(&white), 4, [0, 0, 4, 4], &[true; 4], Vec::new()).parts, [[1, 0, 1, 4]]);
         // Told of no rows, or none drawn in: nothing.
-        assert!(picture_of(&black, Opacity::White(&white), 4, [0, 0, 4, 4], &[]).parts.is_empty());
-        assert!(picture_of(&black, Opacity::White(&white), 4, [0, 0, 4, 4], &[false; 4]).parts.is_empty());
+        assert!(picture_of(&black, Opacity::White(&white), 4, [0, 0, 4, 4], &[], Vec::new()).parts.is_empty());
+        assert!(picture_of(&black, Opacity::White(&white), 4, [0, 0, 4, 4], &[false; 4], Vec::new()).parts.is_empty());
     }
 
     #[test]
@@ -430,8 +421,8 @@ mod tests {
         let drawn = canvas.touched().unwrap();
         draw(&mut Canvas::new(&mut white, width as u32, height as u32));
         let place = [0, 0, width as i32, height as i32];
-        let kept = picture_of(&black, Opacity::Kept(&alpha), width, place, &drawn);
-        let told = picture_of(&black, Opacity::White(&white), width, place, &drawn);
+        let kept = picture_of(&black, Opacity::Kept(&alpha), width, place, &drawn, Vec::new());
+        let told = picture_of(&black, Opacity::White(&white), width, place, &drawn, Vec::new());
         assert_eq!(kept.parts, told.parts);
         // Each layer rounds down, the twenty rings of a shadow one on another
         // too, and not in the same places the two ways: a few levels apart.

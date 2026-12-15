@@ -121,8 +121,9 @@ impl Measured {
                     let (r, g, b) = (r as i32, g as i32, b as i32);
                     let blue = (-29 * r - 99 * g + 128 * b) >> 8;
                     let red = (128 * r - 116 * g - 12 * b) >> 8;
-                    let across = ((blue + 128).clamp(0, 255) as usize * SIDE / 256).min(SIDE - 1);
-                    let down = ((128 - red).clamp(0, 255) as usize * SIDE / 256).min(SIDE - 1);
+                    // SIDE == 128, so (v * 128 / 256) == (v >> 1), clamped in 0..127.
+                    let across = ((blue + 128).clamp(0, 255) as usize) >> 1;
+                    let down = ((128 - red).clamp(0, 255) as usize) >> 1;
                     self.vector[down * SIDE + across] += 1;
                 }
             }
@@ -198,16 +199,6 @@ fn rgb(r: u32, g: u32, b: u32) -> u32 {
     r.min(255) << 16 | g.min(255) << 8 | b.min(255)
 }
 
-/// How far up a count comes, of `height`, against the largest there is:
-/// in proportion, or by its logarithm, which lets the small ones be seen.
-fn rise(count: u32, most: u32, height: i32, log: bool) -> i32 {
-    let part = match log {
-        true => f64::from(count).ln_1p() / f64::from(most.max(1)).ln_1p(),
-        false => f64::from(count) / f64::from(most.max(1)),
-    };
-    (part.min(1.0) * f64::from(height)).round() as i32
-}
-
 /// The three channels' levels over each other, or each on a row of its
 /// own. The two ends are left out of what sets the height: a picture
 /// with much pure black or white would flatten everything between.
@@ -217,11 +208,17 @@ pub fn histogram(place: &mut Place, measured: &Measured, log: bool, rows: bool) 
     let (w, h) = (place.w, place.h);
     let band = if rows { h / 3 } else { h };
     let skip = (-place.x).max(0);
+    let inv_denom = if log { 1.0 / f64::from(most.max(1)).ln_1p() } else { 1.0 / f64::from(most.max(1)) };
+    let height_f = f64::from(band - if rows { 2 } else { 0 });
     // How far up each channel comes in each column.
     let up: Vec<[i32; 3]> = (0..w)
         .map(|x| {
             let level = (x * 256 / w.max(1)).clamp(0, 255) as usize;
-            std::array::from_fn(|channel| rise(measured.levels[channel][level], most, band - if rows { 2 } else { 0 }, log))
+            std::array::from_fn(|channel| {
+                let count = measured.levels[channel][level];
+                let part = if log { f64::from(count).ln_1p() * inv_denom } else { f64::from(count) * inv_denom };
+                (part.min(1.0) * height_f).round() as i32
+            })
         })
         .collect();
     // The color of each mix of the three, by which of them reach a row.
@@ -232,13 +229,19 @@ pub fn histogram(place: &mut Place, measured: &Measured, log: bool, rows: bool) 
     for y in 0..h {
         let (channel_row, height_up) = if rows { ((y / band.max(1)).min(2) as usize, band * ((y / band.max(1)).min(2) + 1) - 1 - y) } else { (0, h - 1 - y) };
         let row = place.row(y);
-        for (pixel, up) in row.iter_mut().zip(&up[skip as usize..]) {
-            let mask = match rows {
-                true => usize::from(height_up < up[channel_row]) << channel_row,
-                false => (0..3).filter(|channel| height_up < up[*channel]).fold(0, |mask, channel| mask | 1 << channel),
-            };
-            if mask != 0 {
-                *pixel = mixes[mask];
+        if rows {
+            let color = mixes[1 << channel_row];
+            for (pixel, up) in row.iter_mut().zip(&up[skip as usize..]) {
+                if height_up < up[channel_row] {
+                    *pixel = color;
+                }
+            }
+        } else {
+            for (pixel, up) in row.iter_mut().zip(&up[skip as usize..]) {
+                let mask = usize::from(height_up < up[0]) | (usize::from(height_up < up[1]) << 1) | (usize::from(height_up < up[2]) << 2);
+                if mask != 0 {
+                    *pixel = mixes[mask];
+                }
             }
         }
     }
@@ -249,8 +252,8 @@ pub fn histogram(place: &mut Place, measured: &Measured, log: bool, rows: bool) 
 fn panel(place: &mut Place, counts: &[u32], per_level: usize, first: usize, columns: usize, left: i32, w: i32, color: [u32; 3], per_column: f64) {
     let h = place.h;
     let skip = (-place.x).max(0);
-    // Which column of counts each pixel across draws.
-    let across: Vec<usize> = (0..w).map(|x| first + (x as usize * columns / w.max(1) as usize).min(columns - 1)).collect();
+    // Which column of counts each pixel across draws (relative to `first`).
+    let across: Vec<u16> = (0..w).map(|x| ((x as usize * columns / w.max(1) as usize).min(columns - 1)) as u16).collect();
     // How bright a cell is by how many fell in it, by the root so that the
     // few show: full at a tenth of a column's share.
     let full = (per_column / 10.0).max(1.0);
@@ -260,24 +263,27 @@ fn panel(place: &mut Place, counts: &[u32], per_level: usize, first: usize, colu
             rgb(11 + color[0] * lit / 255, 11 + color[1] * lit / 255, 11 + color[2] * lit / 255)
         })
         .collect();
-    let mut sums = vec![0u32; w as usize];
+    let max_shade = shades.len() - 1;
+    let mut col_sums = [0u32; WAVE];
+    let start = (left - skip).max(0) as usize;
+    let lead = (skip - left).max(0) as usize;
     for y in 0..h {
         // The levels that share this row of the graph, the top one first.
         let from = ((h - 1 - y) * 256 / h).clamp(0, 255) as usize;
         let to = (((h - y) * 256 / h) as usize).clamp(from + 1, 256);
-        sums.iter_mut().for_each(|sum| *sum = 0);
+        let sums = &mut col_sums[..columns];
+        sums.fill(0);
         for level in from..to {
-            let cells = &counts[level * per_level..][..per_level];
-            for (sum, column) in sums.iter_mut().zip(&across) {
-                *sum += cells[*column];
+            let cells = &counts[level * per_level + first..][..columns];
+            for (sum, &c) in sums.iter_mut().zip(cells) {
+                *sum += c;
             }
         }
         let row = place.row(y);
-        let start = (left - skip).max(0) as usize;
-        let lead = (skip - left).max(0) as usize;
-        for (pixel, sum) in row.iter_mut().skip(start).zip(sums.iter().skip(lead)) {
-            if *sum > 0 {
-                *pixel = shades[(*sum as usize).min(shades.len() - 1)];
+        for (pixel, &col) in row.iter_mut().skip(start).zip(across.iter().skip(lead)) {
+            let sum = sums[col as usize];
+            if sum > 0 {
+                *pixel = shades[(sum as usize).min(max_shade)];
             }
         }
     }
@@ -341,13 +347,14 @@ pub fn vector(place: &mut Place, measured: &Measured) {
             })
             .collect();
         let skip = (-place.x).max(0);
+        let start = (left - skip).max(0) as usize;
+        let x_map: Vec<u8> = (0..side as usize).map(|x| ((x * SIDE / side as usize).min(SIDE - 1)) as u8).collect();
         for y in 0..side {
             let down = (y as usize * SIDE / side as usize).min(SIDE - 1);
             let line = &cells[down * SIDE..][..SIDE];
             let row = place.row(top + y);
-            let start = (left - skip).max(0) as usize;
-            for (x, pixel) in row.iter_mut().skip(start).take(side as usize).enumerate() {
-                *pixel = line[(x * SIDE / side as usize).min(SIDE - 1)];
+            for (pixel, &mx) in row.iter_mut().skip(start).zip(&x_map) {
+                *pixel = line[mx as usize];
             }
         }
     }
