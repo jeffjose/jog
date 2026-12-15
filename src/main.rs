@@ -2,6 +2,7 @@ mod annotate;
 mod lettering;
 mod app;
 mod boxes;
+mod carried;
 mod commands;
 mod convert;
 mod decode;
@@ -210,6 +211,13 @@ fn main() -> ExitCode {
     if options.listing.filelist.is_none() {
         if let Some(at) = options.paths.iter().position(|path| lists::is_list(path)) {
             options.listing.filelist = Some(options.paths.remove(at));
+        }
+    }
+    // --compare with one picture that carries the one it was made from (an
+    // upscale comfyx saved): those two, the original first.
+    if options.compare.is_some() && options.paths.len() == 1 && options.listing.filelist.is_none() {
+        if let Some(input) = carried::extract(&options.paths[0]) {
+            options.paths.insert(0, input);
         }
     }
     let mut addresses = options.paths.clone();

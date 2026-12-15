@@ -67,7 +67,9 @@ pub const TOPICS: &[(&str, &str, &str)] = &[
       --edit                 open the first picture in Edit (e), to draw on,
                              crop and save; for a video, nothing
   -c, --compare [MODE]       open in Compare: jog a.png b.png -c; MODE is swipe
-                             (the usual), side, flicker, onion or diff
+                             (the usual), side, flicker, onion or diff;
+                             one picture comfyx made (an upscale) is compared
+                             with the one it was made from, which it carries
       --watch                add files as they appear in the directories, and
                              drop those that go (W turns it on and off)"),
     ("sessions", "Sessions", "
