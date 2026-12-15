@@ -12,6 +12,10 @@ Shows the files named, and the images and videos in any directories named.
 With no arguments, opens the current directory. To open a directory at a
 particular file: jog DIR --start-at FILE
 
+jog - reads the paths and addresses piped in, a line each; with nothing piped,
+those on the clipboard: copy a link, then jog -. In the window, Ctrl+O opens
+a path or address typed, Ctrl+V the clipboard.
+
 HOST:PATH opens PATH on another machine over ssh, read as it would be here:
 jog skyfall:. is this directory on skyfall; HOST:~/x starts at the home there.
 

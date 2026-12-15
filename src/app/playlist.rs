@@ -530,21 +530,70 @@ impl App {
         self.redraw();
     }
 
-    /// Opens a playlist, or a folder, in place of what is open, which is
-    /// gone back to as a workspace is.
-    pub(super) fn open_list(&mut self, typed: &str) {
-        let path = typed_path(typed.trim());
-        if path.as_os_str().is_empty() {
+    /// Ctrl+O: the box for a file, folder, playlist or address. A path or
+    /// an address on the clipboard is in it already, to be opened with
+    /// Enter or typed over; read off the main thread, as a clipboard's
+    /// owner can be slow to answer.
+    pub(super) fn ask_open(&mut self) {
+        self.ask_list_path(false);
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let Some(text) = ops::clipboard() else { return };
+            let text = text.trim();
+            let one = !text.is_empty() && !text.contains('\n');
+            if one && lists::from_text(text.as_bytes()).first().is_some_and(|path| openable(path)) {
+                let _ = proxy.send_event(Event::OpenSuggested(text.to_string()));
+            }
+        });
+    }
+
+    /// The clipboard's path or address, put in the Open box if it is
+    /// still up and nothing has been typed in it.
+    pub(super) fn open_suggested(&mut self, text: String) {
+        let Some(prompt) = &mut self.prompt else { return };
+        if prompt.kind != PromptKind::OpenList || !prompt.field.text.is_empty() {
             return;
         }
+        let text: Vec<char> = text.chars().collect();
+        prompt.field = TextField::new(text.clone(), text.len());
+        prompt.field.anchor = Some(0);
+        self.redraw();
+    }
+
+    /// Ctrl+V: what the clipboard names, a path or an address a line,
+    /// opened as Ctrl+O would.
+    pub(super) fn open_clipboard(&mut self) {
+        self.open_from(true, || ops::clipboard().unwrap_or_default());
+    }
+
+    /// Opens a playlist, a folder, a file or an address, or several a
+    /// line, in place of what is open, which is gone back to as a
+    /// workspace is.
+    pub(super) fn open_list(&mut self, typed: &str) {
+        let typed = typed.to_string();
+        self.open_from(false, move || typed);
+    }
+
+    fn open_from(&mut self, pasted: bool, text: impl FnOnce() -> String + Send + 'static) {
         let (recursive, proxy) = (self.options.listing.recursive, self.proxy.clone());
         std::thread::spawn(move || {
-            let is_list = lists::is_list(&path);
-            if !is_list && !path.exists() && !files::is_url(&path) {
-                let _ = proxy.send_event(Event::ListOpened(Err(format!("Not there · {}", short_dir(&path)))));
+            let named = lists::from_text(text().trim().as_bytes());
+            let missing = named.iter().find(|path| !openable(path));
+            let said = match (named.is_empty(), missing) {
+                (true, _) if pasted => Some("Clipboard empty".to_string()),
+                (true, _) => return,
+                (false, Some(_)) if pasted && named.len() == 1 => Some("No path or address on the clipboard".to_string()),
+                (false, Some(path)) => Some(format!("Not there · {}", short_dir(path))),
+                (false, None) => None,
+            };
+            if let Some(said) = said {
+                let _ = proxy.send_event(Event::ListOpened(Err(said)));
                 return;
             }
-            let (filelist, paths) = if is_list { (Some(path), Vec::new()) } else { (None, vec![path]) };
+            let (filelist, paths) = match &named[..] {
+                [one] if lists::is_list(one) => (Some(one.clone()), Vec::new()),
+                _ => (None, named),
+            };
             let files = list_now(&paths, filelist.clone(), recursive);
             let _ = proxy.send_event(Event::ListOpened(Ok(Opened { filelist, paths, files })));
         });
@@ -910,6 +959,12 @@ fn moved_files(row: &FolderRow, files: &[PathBuf]) -> Vec<(usize, PathBuf)> {
 }
 
 /// What is typed as a path: from home, or on a machine that is open.
+/// Whether a path or address named can be opened: a playlist, a file or
+/// folder that is there, or an address.
+fn openable(path: &Path) -> bool {
+    lists::is_list(path) || files::is_url(path) || path.exists()
+}
+
 fn typed_path(typed: &str) -> PathBuf {
     if files::is_url(Path::new(typed)) {
         return PathBuf::from(typed);

@@ -172,18 +172,26 @@ fn main() -> ExitCode {
     // another jog is in it too.
     let _release = remote::Release;
     serve::set_debug(options.debug);
-    // `-`: the paths are piped in.
+    // `-`: the paths are piped in; or, with nothing piped, those on the
+    // clipboard.
     if options.paths.iter().any(|path| path.as_os_str() == "-") {
-        match lists::from_stdin() {
-            Ok(piped) => {
+        use std::io::IsTerminal;
+        let pasted = std::io::stdin().is_terminal();
+        let named = if pasted {
+            Ok(ops::clipboard().map(|text| lists::from_text(text.as_bytes())).unwrap_or_default())
+        } else {
+            lists::from_stdin()
+        };
+        match named {
+            Ok(named) => {
                 let at = options.paths.iter().position(|path| path.as_os_str() == "-").unwrap_or(0);
                 options.paths.retain(|path| path.as_os_str() != "-");
-                options.paths.splice(at..at, piped);
+                options.paths.splice(at..at, named);
             }
             Err(error) => eprintln!("jog: cannot read the paths piped in: {error}"),
         }
         if options.paths.is_empty() {
-            eprintln!("jog: no paths piped in");
+            eprintln!("jog: {}", if pasted { "no path or address on the clipboard" } else { "no paths piped in" });
             return ExitCode::FAILURE;
         }
     }

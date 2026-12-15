@@ -341,6 +341,8 @@ pub enum Event {
     ListSaved(u64),
     /// A playlist or folder to open, listed; and files to add to the list.
     ListOpened(Result<playlist::Opened, String>),
+    /// A path or address on the clipboard, for the Open box.
+    OpenSuggested(String),
     ListAdded(Vec<PathBuf>),
     /// The files of the playlist that are not there.
     ListMissing(Vec<(usize, PathBuf)>),
@@ -3201,7 +3203,8 @@ impl App {
             Remove => self.remove_from_list(self.targets(), event_loop),
             SavePlaylist => self.save_playlist(),
             SaveFilelist => self.ask_save(),
-            OpenPlaylist => self.ask_list_path(false),
+            Open => self.ask_open(),
+            OpenClipboard => self.open_clipboard(),
             AddFiles => self.ask_list_path(true),
             ChangeFolder => self.ask_change_folder(),
             RemoveMissing => self.remove_missing(event_loop),
@@ -4559,6 +4562,7 @@ impl App {
             Event::FilesDone(done) => self.files_done(done, event_loop),
             Event::ListSaved(ticket) => self.list_saved(ticket),
             Event::ListOpened(opened) => self.list_opened(opened),
+            Event::OpenSuggested(text) => self.open_suggested(text),
             Event::ListAdded(found) => self.list_added(found, event_loop),
             Event::ListMissing(gone) => self.list_missing(gone),
             Event::FolderFound(ticket, at, found) => self.folder_found(ticket, at, found),

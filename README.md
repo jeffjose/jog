@@ -27,6 +27,7 @@ jog PHOTOS/            # a folder, fullscreen
 jog -r PHOTOS/         # and its subfolders
 jog clip.mp4           # videos play through libmpv
 jog https://…          # a picture, a video, or a page with one (yt-dlp)
+jog -                  # whatever path or address is on the clipboard
 jog skyfall:.          # this folder, on skyfall, over ssh
 jog trip.txt           # a playlist: a path or an address on each line
 jog --thumb 446x251 clip.mp4 > t.png   # a thumbnail as a PNG, no window (jot uses it)
@@ -50,7 +51,8 @@ skyfall:/srv/clip.mp4
 ```
 
 `jog trip.txt` opens one (`.txt`, `.m3u`, `.m3u8`, or any text file that
-starts with a path), `find … | jog -` reads one from a pipe, and `-f FILE`
+starts with a path), `find … | jog -` reads one from a pipe (with nothing
+piped, `jog -` opens what is on the clipboard), and `-f FILE`
 reads a file as one whatever it looks like.
 
 The file list (`p`) is where one is edited. `Del` or the cross takes a row

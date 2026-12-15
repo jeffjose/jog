@@ -172,7 +172,10 @@ pub enum Command {
     /// it, to one that is asked for.
     SavePlaylist,
     SaveFilelist,
-    OpenPlaylist,
+    /// Open a file, folder, playlist or address: typed, or on the
+    /// clipboard.
+    Open,
+    OpenClipboard,
     AddFiles,
     /// Say that the files of a folder are now in another.
     ChangeFolder,
@@ -319,6 +322,10 @@ pub fn for_key(key: Key<&str>, modifiers: ModifiersState, numpad: bool) -> Optio
     };
     Some(match key {
         Key::Named(named) => match named {
+            // Back and forward, as a browser has them: where a jump was
+            // made from, and on again.
+            NamedKey::ArrowLeft if modifiers.alt_key() => TravelBack,
+            NamedKey::ArrowRight if modifiers.alt_key() => TravelForward,
             NamedKey::ArrowRight => arrow(1, 0).unwrap_or(Next),
             NamedKey::ArrowLeft => arrow(-1, 0).unwrap_or(Previous),
             NamedKey::ArrowUp => arrow(0, -1).unwrap_or(ZoomIn),
@@ -377,11 +384,11 @@ pub fn for_key(key: Key<&str>, modifiers: ModifiersState, numpad: bool) -> Optio
             "f" => ToggleFullscreen,
             "t" => ToggleFilmstrip,
             "D" => Delete,
+            "v" if modifiers.control_key() => OpenClipboard,
             "v" => Compare,
-            "o" if modifiers.control_key() => TravelBack,
+            "o" if modifiers.control_key() => Open,
             // Inspect, as a browser opens its developer tools.
             "I" | "i" if modifiers.control_key() && modifiers.shift_key() => Inspect,
-            "i" if modifiers.control_key() => TravelForward,
             "i" => ToggleInfo,
             "I" => ToggleDebug,
             "e" => Edit,
@@ -715,7 +722,8 @@ pub fn command_icon(command: Command) -> &'static str {
         TravelForward => ARROW_RIGHT,
         CopyName | CopyViewedName | CopyViewedPath | CopyViewedSize => COPY,
         SavePlaylist | SaveFilelist => SAVE,
-        OpenPlaylist => LIST,
+        Open => EXTERNAL_LINK,
+        OpenClipboard => CLIPBOARD,
         AddFiles => PLUS,
         ChangeFolder => FOLDER_INPUT,
         RemoveMissing => LIST_X,
@@ -844,8 +852,8 @@ const GO: &[Option<MenuItem>] = &[
     item("Last file", "End", Command::Last),
     item("Forward 5% of the files", "", Command::JumpForward),
     item("Back 5% of the files", "", Command::JumpBack),
-    item("Back from the jump", "Ctrl+O", Command::TravelBack),
-    item("Forward again", "Ctrl+I", Command::TravelForward),
+    item("Back from the jump", "Alt+Left", Command::TravelBack),
+    item("Forward again", "Alt+Right", Command::TravelForward),
     item("Next folder", "}", Command::NextDir),
     item("Previous folder", "{", Command::PreviousDir),
     None,
@@ -935,6 +943,9 @@ const MARKS: &[Option<MenuItem>] = &[
 ];
 
 const FILE: &[Option<MenuItem>] = &[
+    item("Open…", "Ctrl+O", Command::Open),
+    item("Open the clipboard", "Ctrl+V", Command::OpenClipboard),
+    None,
     item("Copy to folder", "V", Command::CopyTo),
     item("Move to folder", "M", Command::MoveTo),
     item("Copy to…", "", Command::CopyToAsk),
@@ -968,7 +979,7 @@ pub const PLAYLIST: &[Option<MenuItem>] = &[
     Some(MenuItem { label: "Back to saved", keys: "", command: Command::BackToSaved, applies: Applies::ChangedFile, sub: &[] }),
     item("Undo", "u", Command::Undo),
     None,
-    item("Open playlist…", "", Command::OpenPlaylist),
+    item("Open…", "Ctrl+O", Command::Open),
     item("Add files…", "", Command::AddFiles),
     None,
     item("Change folder…", "", Command::ChangeFolder),
@@ -1316,6 +1327,8 @@ pub const HELP: &[&[(&str, &[(&str, &str)])]] = &[
                 ("Ctrl+G", "Workspaces: look over them all"),
                 ("@  Ctrl+1  Ctrl+Tab", "Workspaces: list, go to, next"),
                 ("Ctrl+`", "Back to what jog was started on"),
+                ("Alt+Left  Alt+Right", "Back from a jump / forward again"),
+                ("Ctrl+O  Ctrl+V", "Open a path or address / the clipboard"),
                 ("word  ^start  !not", "Match names"),
                 ("#image  #video  #marked  >10mb", "Match kinds and sizes"),
                 ("a b  |  c", "a and b, or c"),
@@ -1381,7 +1394,7 @@ pub const HELP: &[&[(&str, &[(&str, &str)])]] = &[
                 ("H", "Ultra HDR: SDR, HDR, gain map"),
                 ("k", "Keep zoom between files"),
                 ("R", "Draw at full quality now"),
-                ("Ctrl+arrows  Alt+arrows", "Scroll, by a page"),
+                ("Ctrl+arrows  Alt+Up  Alt+Down", "Scroll, by a page"),
                 ("Drag", "Pan"),
                 ("Middle drag  Ctrl+wheel", "Zoom"),
                 (")  (", "Rotate right / left"),

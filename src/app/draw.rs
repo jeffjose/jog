@@ -1045,7 +1045,7 @@ impl App {
                     let count = if marked { self.marks.len() } else { self.total() };
                     (commands::icons::SAVE, format!("Save {count} {}", if marked { "marked as" } else { "files as" }), "Enter to save  ·  Tab completes")
                 }
-                PromptKind::OpenList => (commands::icons::LIST, "Open playlist".to_string(), "a playlist, or a folder  ·  Tab completes"),
+                PromptKind::OpenList => (commands::icons::EXTERNAL_LINK, "Open".to_string(), "a file, folder, playlist or address  ·  Tab completes"),
                 PromptKind::AddFiles | PromptKind::ChangeFolder => (commands::icons::PLUS, "Add to the list".to_string(), "a file, folder, address or playlist  ·  Tab completes"),
                 PromptKind::TrackLanguage(_) => (commands::icons::PENCIL, "Language".to_string(), "eng, kor, fre…  ·  Enter to set"),
                 PromptKind::TrackTitle(_) => (commands::icons::PENCIL, "Title".to_string(), "Enter to set  ·  empty clears it"),

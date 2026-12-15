@@ -29,7 +29,13 @@ pub fn read(path: &Path) -> Result<List> {
 pub fn from_stdin() -> Result<Vec<PathBuf>> {
     let mut bytes = Vec::new();
     std::io::stdin().read_to_end(&mut bytes)?;
-    Ok(parse(&bytes, Path::new(""), &std::env::current_dir().unwrap_or_default()).paths)
+    Ok(from_text(&bytes))
+}
+
+/// The paths and addresses in some text, a line each: piped in, pasted or
+/// typed. Relative ones are from where jog is started.
+pub fn from_text(bytes: &[u8]) -> Vec<PathBuf> {
+    parse(bytes, Path::new(""), &std::env::current_dir().unwrap_or_default()).paths
 }
 
 /// The lines that name something, without what Windows ends them with.
