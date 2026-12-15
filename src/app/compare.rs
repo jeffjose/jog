@@ -779,6 +779,11 @@ impl App {
         let ids = match (marked.as_slice(), pictures.as_slice()) {
             ([a, b], _) => [*a, *b],
             ([one], _) if *one != here => [*one, here],
+            // None marked and the one on view carries the picture it was
+            // made from (an upscale comfyx saved): the two, the original
+            // first. Before the only-two-listed rule, so two upscales in
+            // a folder are each compared with their own.
+            ([], _) if let Some(original) = self.carried_of(here) => [original, here],
             ([], [a, b]) => [*a, *b],
             _ => return self.toast("Mark one or two pictures (x)"),
         };
@@ -873,6 +878,53 @@ impl App {
 
     /// --compare: opens in Compare, in the mode asked for, when there is a
     /// pair to compare.
+    /// The picture `id` carries, as a file id of its own: taken out once,
+    /// to the cache, and kept off the list. None for a video, or a file
+    /// that carries nothing.
+    fn carried_of(&mut self, id: usize) -> Option<usize> {
+        if let Some(had) = self.carried.get(&id) {
+            return Some(*had);
+        }
+        if files::is_video(&self.files[id]) {
+            return None;
+        }
+        let path = crate::carried::extract(&self.files[id])?;
+        let carried = self.files.len();
+        self.loader.add_file(path.clone());
+        self.files.push(path);
+        self.carried.insert(id, carried);
+        Some(carried)
+    }
+
+    /// On to the next picture (or the one before) that carries its
+    /// original, and Compare on that pair, in the same mode.
+    fn compare_step(&mut self, forward: bool) {
+        let mode = self.compare.as_ref().map_or(Mode::Swipe, |compare| compare.mode);
+        let mut at = self.focus();
+        loop {
+            at = match if forward { at.checked_add(1) } else { at.checked_sub(1) } {
+                Some(next) if next < self.list.len() => next,
+                _ => break,
+            };
+            let id = self.list[at];
+            if self.carried_of(id).is_none() {
+                continue;
+            }
+            match &mut self.grid {
+                Some(grid) => grid.cursor = at,
+                None => self.go_to(at, forward),
+            }
+            self.row_target = None;
+            return self.open_compare_in(mode);
+        }
+        self.toast(if forward { "The last that carries its original" } else { "The first that carries its original" });
+    }
+
+    /// A file taken out of another for Compare, shown though not listed.
+    fn is_carried(&self, id: usize) -> bool {
+        self.carried.values().any(|had| *had == id)
+    }
+
     pub fn compare_on_open(&mut self, mode: Mode) -> bool {
         self.open_compare_in(mode);
         self.compare.is_some()
@@ -1018,6 +1070,15 @@ impl App {
 
     /// Compare's own keys; whether the key was one.
     pub(super) fn compare_key(&mut self, key: Key<&str>) -> bool {
+        // A picture compared with the original it carries: ← and → go on
+        // to the one before or after that carries one too, compared the
+        // same way, so a folder of upscales is gone through in Compare.
+        if let Key::Named(named @ (NamedKey::ArrowLeft | NamedKey::ArrowRight)) = key {
+            if self.compare.as_ref().is_some_and(|compare| compare.ids.iter().any(|id| self.is_carried(*id))) {
+                self.compare_step(named == NamedKey::ArrowRight);
+                return true;
+            }
+        }
         let shift = self.modifiers.shift_key();
         let (glide, mouse) = (self.options.animations, self.mouse);
         let Some(compare) = &mut self.compare else { return false };
@@ -1283,7 +1344,7 @@ impl App {
         let Some(mut compare) = self.compare.take() else { return };
         // One of the two trashed, deleted or taken off the list from its
         // menu: nothing left to compare it with.
-        if compare.ids.iter().any(|id| !self.list.contains(id)) {
+        if compare.ids.iter().any(|id| !self.list.contains(id) && !self.is_carried(*id)) {
             return self.redraw();
         }
         let names = compare.ids.map(|id| self.name_of(id));
@@ -1357,7 +1418,8 @@ impl App {
             Mode::Difference => "- + amplify  ·  g gray  ·  s save",
         };
         let hold = if compare.mode == Mode::Flicker { "" } else { "Space hold the first  ·  " };
-        let keys = format!("1–5 mode  ·  {for_mode}  ·  Tab swap  ·  {hold}click look closer  ·  z zoom  ·  h [ ] hotspots  ·  i numbers  ·  u hide all  ·  c copy  ·  Esc close");
+        let step = if compare.ids.iter().any(|id| self.is_carried(*id)) { "← → next  ·  " } else { "" };
+        let keys = format!("{step}1–5 mode  ·  {for_mode}  ·  Tab swap  ·  {hold}click look closer  ·  z zoom  ·  h [ ] hotspots  ·  i numbers  ·  u hide all  ·  c copy  ·  Esc close");
         text.draw(canvas, pad, fy + (foot_h - small_line) / 2, small, DIM_TEXT_COLOR, &keys);
         let zoom = compare.zoom_words();
         let at = compare.views.iter().find(|(_, _, dest)| in_rect(mouse, *dest)).map(|(_, shown, dest)| {

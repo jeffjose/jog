@@ -1403,6 +1403,9 @@ pub struct App {
     /// asked for.
     compare: Option<compare::Compare>,
     compare_ticket: u64,
+    /// The picture each file carries (an upscale's original, written in
+    /// by comfyx), taken out for Compare: a file of its own, never listed.
+    carried: HashMap<usize, usize>,
     preview_id: Option<usize>,
     preview_frame: Option<Frame>,
     /// Where along the seek bar the pointer is, from 0 to 1, while over it.
@@ -2167,6 +2170,7 @@ impl App {
             back_ticket: 0,
             compare: None,
             compare_ticket: 0,
+            carried: HashMap::new(),
             preview_id: None,
             preview_frame: None,
             hover: None,

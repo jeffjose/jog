@@ -242,7 +242,8 @@ pub enum Command {
     /// Convert the target videos by ffmpeg.
     ConvertVideo(Target),
     /// Compare two pictures: the two marked, the one marked and the one
-    /// on view, or the only two listed.
+    /// on view, the one on view and the original it carries (an upscale
+    /// comfyx saved; ← → then go through them), or the only two listed.
     Compare,
     PlayPause,
     SeekForward,
