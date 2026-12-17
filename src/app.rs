@@ -1439,6 +1439,9 @@ pub struct App {
     /// Playback speed, kept from one video to the next.
     speed: f64,
     muted: bool,
+    /// How loud videos play, as mpv counts: kept from one video to the next,
+    /// and from one run to the next.
+    volume: f64,
     /// What a video that has played to its end does, kept from one video
     /// to the next.
     looping: Looping,
@@ -2187,6 +2190,7 @@ impl App {
             pointer_found: input::Arrival::Coming,
             speed: 1.0,
             muted: false,
+            volume: volume::remembered(),
             // Measuring playback for a set time: the video loops meanwhile.
             looping: if bench_seconds().is_some() { Looping::File } else { Looping::Off },
             bench_quit: bench_seconds().map(|seconds| Instant::now() + Duration::from_secs_f64(seconds + 1.5)),
@@ -2373,6 +2377,7 @@ impl App {
         }
         self.remember_position();
         self.save_session();
+        self.remember_volume();
         self.print_marked();
         self.hitches.summary();
         filework::finish();
@@ -4488,6 +4493,8 @@ impl ApplicationHandler<Event> for App {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        // Closed by the window manager, not left: kept all the same.
+        self.remember_volume();
         self.hitches.summary();
         filework::finish();
         self.finish_writing();
@@ -4590,6 +4597,7 @@ impl App {
                     if let Some(id) = self.video_window_id(usize::from(self.active ^ 1)) {
                         spare.set("wid", &id.to_string());
                     }
+                    spare.set("volume", &format!("{:.0}", self.volume));
                 }
                 self.spare = spare.ok().map(|player| Spare { player, id: None, from: 0.0 });
                 self.apply_subtitles();

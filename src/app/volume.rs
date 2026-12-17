@@ -10,7 +10,60 @@ use super::*;
 /// The loudest the slider goes, as mpv counts: what the file has, no more.
 const LOUDEST: f64 = 100.0;
 
+/// The loudest mpv plays (its volume-max): Up goes past the slider's top.
+const MOST: f64 = 130.0;
+
+fn kept() -> Option<std::path::PathBuf> {
+    // A scripted run plays as loud as the file is, whatever was left.
+    if std::env::var_os("JOG_SNAPSHOT").is_some() {
+        return None;
+    }
+    crate::positions::state_dir().map(|dir| dir.join("volume"))
+}
+
+/// The volume the last run ended at; the file's own without one.
+pub(super) fn remembered() -> f64 {
+    read(kept().and_then(|file| std::fs::read_to_string(file).ok()).as_deref())
+}
+
+fn read(said: Option<&str>) -> f64 {
+    said.and_then(|text| text.trim().parse::<f64>().ok()).filter(|v| v.is_finite()).map_or(LOUDEST, |v| v.clamp(0.0, MOST))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn kept_volume_is_read_back_within_bounds() {
+        assert_eq!(super::read(Some("40\n")), 40.0);
+        assert_eq!(super::read(Some("0\n")), 0.0);
+        assert_eq!(super::read(Some("500")), super::MOST);
+        assert_eq!(super::read(Some("-3")), 0.0);
+        assert_eq!(super::read(Some("loud")), super::LOUDEST);
+        assert_eq!(super::read(Some("NaN")), super::LOUDEST);
+        assert_eq!(super::read(None), super::LOUDEST);
+    }
+}
+
 impl App {
+    /// The volume all players play at, now and in the next run.
+    pub(super) fn set_volume(&mut self, volume: f64) {
+        self.volume = volume.clamp(0.0, MOST);
+        for player in self.players() {
+            player.set("volume", &format!("{:.0}", self.volume));
+        }
+    }
+
+    /// Kept for the next run, on leaving: when it is not what it was.
+    pub(super) fn remember_volume(&self) {
+        let Some(file) = kept() else { return };
+        if (remembered() - self.volume).abs() < 0.5 {
+            return;
+        }
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(file, format!("{:.0}\n", self.volume));
+    }
     /// Where the slider would stand on `bar`: over the volume button. And
     /// whether the pointer is on the button, the slider or between them.
     fn volume_place(&self, bar: &SeekBar) -> Option<([i32; 4], bool)> {
@@ -56,8 +109,10 @@ impl App {
         let Some(place) = self.volume_place(&bar).map(|(place, _)| place) else { return };
         let (_, track_top, track_h) = self.volume_track(place, bar.unit);
         let share = (1.0 - (y - f64::from(track_top)) / f64::from(track_h.max(1))).clamp(0.0, 1.0);
-        let Some(player) = &self.player else { return };
-        player.set("volume", &format!("{:.0}", share * LOUDEST));
+        if self.player.is_none() {
+            return;
+        }
+        self.set_volume(share * LOUDEST);
         if self.muted && share > 0.0 {
             self.muted = false;
             for player in self.players() {
@@ -75,7 +130,7 @@ impl App {
         draw::panel(canvas, x, y, w, h, w / 2);
         let unit = bar.unit;
         let (middle, track_top, track_h) = self.volume_track(place, unit);
-        let volume = self.player.as_ref().and_then(|player| player.number("volume")).unwrap_or(LOUDEST);
+        let volume = self.volume;
         let share = if self.muted { 0.0 } else { (volume / LOUDEST).clamp(0.0, 1.0) };
         let thickness = (unit / 3).max(3);
         canvas.round_fill(middle - thickness / 2, track_top, thickness, track_h, thickness / 2, TEXT_COLOR, 72);

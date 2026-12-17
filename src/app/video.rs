@@ -356,6 +356,9 @@ impl App {
             Ok(player) => {
                 player.set("speed", &self.playing_speed().to_string());
                 player.set("mute", if self.muted { "yes" } else { "no" });
+                // Started anew (the first, or one in place of one that
+                // crashed), it plays as loud as the one before it.
+                player.set("volume", &format!("{:.0}", self.volume));
                 // Drawing on the GPU: into a window of its own inside this one.
                 if let Some(id) = self.video_window_id(usize::from(self.active)) {
                     player.set("wid", &id.to_string());
@@ -440,9 +443,7 @@ impl App {
                     spare.id = None;
                     player.set("speed", &speed);
                     player.set("mute", if self.muted { "yes" } else { "no" });
-                    if let Some(volume) = old.number("volume") {
-                        player.set("volume", &volume.to_string());
-                    }
+                    player.set("volume", &format!("{:.0}", self.volume));
                     *self.video_view_sent.borrow_mut() = None;
                     // What it said while waiting was said to no one.
                     player.events();
@@ -1250,9 +1251,9 @@ impl App {
             }
             VideoAction::Frame(false) => player.command_later(&[b"frame-back-step"]),
             VideoAction::Volume(change) => {
-                player.command(&[b"add", b"volume", change.to_string().as_bytes()]);
-                let volume = player.number("volume").unwrap_or(0.0);
-                return self.toast(format!("Volume {volume:.0}%"));
+                let volume = (self.volume + f64::from(change)).round();
+                self.set_volume(volume);
+                return self.toast(format!("Volume {:.0}%", self.volume));
             }
         }
         // Pausing says so for a moment, at the top right with the other
