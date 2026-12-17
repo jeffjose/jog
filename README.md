@@ -21,11 +21,15 @@ Videos:
 - `g` shows a folder as a grid with names; `G` as a wall, packed edge to
   edge with no names and every video on it playing. On the wall, `Space`
   turns the pages by themselves.
+- Sounds (wav, mp3, flac, m4a, ogg, opus…) play the same way, showing
+  their cover, or their waveform when they carry none. `--audio` lists
+  only them; `#audio` in the find box narrows to them.
 
 ```sh
 jog PHOTOS/            # a folder, fullscreen
 jog -r PHOTOS/         # and its subfolders
 jog clip.mp4           # videos play through libmpv
+jog --audio music/     # only the sounds in a folder
 jog https://…          # a picture, a video, or a page with one (yt-dlp)
 jog -                  # whatever path or address is on the clipboard
 jog skyfall:.          # this folder, on skyfall, over ssh

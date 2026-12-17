@@ -689,6 +689,18 @@ impl App {
             }
             video.showing = showing;
         }
+        // A sound with no picture of its own is given its waveform to show
+        // as it plays, as its cover would be: made on another thread, or
+        // kept from when its still was.
+        let covered = || tracks::track_list(player).iter().any(|track| track.kind == tracks::TrackKind::Video);
+        if video_started.is_some() && files::is_audio(&self.files[video.id]) && !covered() {
+            let (id, path, proxy) = (video.id, self.files[video.id].clone(), self.proxy.clone());
+            std::thread::spawn(move || {
+                if let Some(png) = crate::decode::waveform_file(&path) {
+                    let _ = proxy.send_event(Event::Waveform(id, png));
+                }
+            });
+        }
         // mpv stalls, for over half a second when changing file, if a frame
         // it has announced is not taken. Redrawing takes it, but that only
         // happens once the video is showing; until then take it here and
@@ -1400,4 +1412,16 @@ impl App {
         self.step(true);
     }
 
+}
+
+impl App {
+    /// The waveform made for a sound, given to the player as its cover if
+    /// that sound is still playing and has no picture of its own.
+    pub(super) fn show_waveform(&mut self, id: usize, png: &Path) {
+        let (Some(video), Some(player)) = (&self.video, &self.player) else { return };
+        if video.id != id || tracks::track_list(player).iter().any(|track| track.kind == tracks::TrackKind::Video) {
+            return;
+        }
+        player.command_later(&[b"video-add", std::os::unix::ffi::OsStrExt::as_bytes(png.as_os_str()), b"select", b"", b"", b"yes"]);
+    }
 }

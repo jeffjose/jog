@@ -20,6 +20,9 @@ enum ExtKind {
     Heif,
     Raw,
     Video,
+    /// Sound alone: played as a video is, its cover or its waveform the
+    /// picture.
+    Audio,
     Other,
 }
 
@@ -36,29 +39,35 @@ fn classify_ext(ext: &str) -> ExtKind {
     match &lower[..bytes.len()] {
         b"jpg" | b"jpeg" | b"jpe" | b"jfif" | b"png" | b"webp" | b"gif" | b"bmp" | b"tif" | b"tiff"
         | b"tga" | b"ico" | b"qoi" | b"hdr" | b"exr" | b"dds" | b"ff" | b"pnm" | b"pbm" | b"pgm"
-        | b"ppm" | b"pam" => ExtKind::Raster,
-        b"svg" | b"svgz" | b"psd" => ExtKind::Ffmpeg,
+        | b"ppm" | b"pam" | b"apng" | b"dib" => ExtKind::Raster,
+        b"svg" | b"svgz" | b"psd" | b"jp2" | b"j2k" | b"jpf" | b"jpx" | b"pcx" | b"sgi" | b"rgb" | b"rgba"
+        | b"xbm" | b"xpm" | b"cur" => ExtKind::Ffmpeg,
         b"jxl" => ExtKind::Jxl,
-        b"heic" | b"heif" | b"hif" | b"avif" => ExtKind::Heif,
+        b"heic" | b"heif" | b"hif" | b"avif" | b"avifs" => ExtKind::Heif,
         b"cr2" | b"cr3" | b"crw" | b"nef" | b"nrw" | b"arw" | b"srf" | b"sr2" | b"dng" | b"raf"
         | b"orf" | b"rw2" | b"pef" | b"srw" | b"3fr" | b"erf" | b"kdc" | b"mrw" | b"iiq" | b"rwl"
         | b"x3f" => ExtKind::Raw,
         b"mp4" | b"mkv" | b"webm" | b"mov" | b"avi" | b"m4v" | b"mpg" | b"mpeg" | b"wmv" | b"flv"
         | b"m2ts" | b"mts" | b"m2t" | b"ts" | b"3gp" | b"3g2" | b"ogv" | b"ogm" | b"vob" | b"asf"
-        | b"f4v" | b"rm" | b"rmvb" | b"divx" | b"mxf" | b"y4m" => ExtKind::Video,
+        | b"f4v" | b"rm" | b"rmvb" | b"divx" | b"mxf" | b"y4m" | b"m2v" | b"dv" | b"mod" | b"tod" | b"nut"
+        | b"ivf" | b"mk3d" => ExtKind::Video,
+        b"wav" | b"mp3" | b"flac" | b"m4a" | b"aac" | b"ogg" | b"oga" | b"opus" | b"wma" | b"aiff" | b"aif"
+        | b"mka" | b"ape" | b"wv" | b"caf" | b"ac3" | b"dts" | b"dsf" | b"dff" | b"amr" => ExtKind::Audio,
         _ => ExtKind::Other,
     }
 }
 
 fn kind_of(path: &Path) -> ExtKind {
-    // A web address is what its first bytes were found to be.
+    let named = extension(path).map_or(ExtKind::Other, classify_ext);
+    // A web address is what its first bytes were found to be: a picture,
+    // or for the player, a sound if its name says so.
     if is_url(path) {
         let probed = PROBED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(kind) = probed.as_ref().and_then(|probed| probed.get(path)) {
-            return *kind;
+            return if *kind == ExtKind::Video && named == ExtKind::Audio { named } else { *kind };
         }
     }
-    extension(path).map_or(ExtKind::Other, classify_ext)
+    named
 }
 
 #[cfg(test)]
@@ -163,9 +172,17 @@ pub fn is_raw(path: &Path) -> bool {
     kind_of(path) == ExtKind::Raw
 }
 
+/// Whether the player plays it: a video, a sound, or a web address that
+/// is no picture.
 pub fn is_video(path: &Path) -> bool {
     let kind = kind_of(path);
-    kind == ExtKind::Video || (kind == ExtKind::Other && is_url(path))
+    kind == ExtKind::Video || kind == ExtKind::Audio || (kind == ExtKind::Other && is_url(path))
+}
+
+/// A sound alone, by its name: played as a video is, with its cover or its
+/// waveform for a picture.
+pub fn is_audio(path: &Path) -> bool {
+    kind_of(path) == ExtKind::Audio
 }
 
 pub fn needs_ffmpeg(path: &Path) -> bool {
@@ -190,18 +207,21 @@ pub fn is_heif(path: &Path) -> bool {
     kind_of(path) == ExtKind::Heif
 }
 
-/// Only pictures, or only videos: what `--images` and `--videos` ask for.
+/// Only pictures, videos or sounds: what `--images`, `--videos` and
+/// `--audio` ask for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Only {
     Pictures,
     Videos,
+    Audio,
 }
 
 /// Whether a file is of the kind asked for, if one was.
 fn of_kind(path: &Path, only: Option<Only>) -> bool {
     match only {
         None => true,
-        Some(Only::Videos) => is_video(path),
+        Some(Only::Videos) => is_video(path) && !is_audio(path),
+        Some(Only::Audio) => is_audio(path),
         Some(Only::Pictures) => !is_video(path),
     }
 }
@@ -689,7 +709,8 @@ fn kind_matches_only(kind: ExtKind, only: Option<Only>) -> bool {
         && match only {
             None => true,
             Some(Only::Videos) => kind == ExtKind::Video,
-            Some(Only::Pictures) => kind != ExtKind::Video,
+            Some(Only::Audio) => kind == ExtKind::Audio,
+            Some(Only::Pictures) => kind != ExtKind::Video && kind != ExtKind::Audio,
         }
 }
 
@@ -1032,6 +1053,24 @@ mod tests {
         let mut names = vec!["img10.jpg", "IMG2.jpg", "img1.jpg", "a.png", "img002b.jpg", "img02.jpg"];
         names.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(names, ["a.png", "img1.jpg", "IMG2.jpg", "img02.jpg", "img002b.jpg", "img10.jpg"]);
+    }
+
+    #[test]
+    fn sounds_play_as_videos_and_are_listed_apart() {
+        let path = |name: &str| PathBuf::from(name);
+        for name in ["a.wav", "b.MP3", "c.flac", "d.m4a", "e.ogg", "f.opus", "g.aiff", "h.mka", "https://x.com/song.mp3?dl=1"] {
+            assert!(is_audio(&path(name)) && is_video(&path(name)), "{name}");
+        }
+        for name in ["a.jp2", "b.pcx", "c.sgi", "d.xbm", "e.xpm", "f.cur"] {
+            assert!(needs_ffmpeg(&path(name)), "{name}");
+        }
+        for name in ["a.m2v", "b.dv", "c.MOD", "d.tod", "e.nut", "f.ivf", "g.mk3d"] {
+            assert!(is_video(&path(name)) && !is_audio(&path(name)), "{name}");
+        }
+        assert!(is_heif(&path("a.avifs")) && is_known(&path("b.apng")) && is_known(&path("c.dib")));
+        assert!(of_kind(&path("a.wav"), Some(Only::Audio)) && !of_kind(&path("a.mp4"), Some(Only::Audio)));
+        assert!(!of_kind(&path("a.wav"), Some(Only::Videos)) && !of_kind(&path("a.wav"), Some(Only::Pictures)));
+        assert!(kind_matches_only(ExtKind::Audio, Some(Only::Audio)) && !kind_matches_only(ExtKind::Audio, Some(Only::Videos)));
     }
 }
 

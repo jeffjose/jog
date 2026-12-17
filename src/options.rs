@@ -8,7 +8,8 @@ use crate::view::Zoom;
 const INTRO: &str = "\
 Usage: jog [OPTIONS] [FILE|DIR]...
 
-Shows the files named, and the images and videos in any directories named.
+Shows the files named, and the images, videos and sounds in any directories
+named.
 With no arguments, opens the current directory. To open a directory at a
 particular file: jog DIR --start-at FILE
 
@@ -57,6 +58,7 @@ pub const TOPICS: &[(&str, &str, &str)] = &[
                              like; a .txt or .m3u needs no -f: jog trip.txt
       --videos, --video      list only the videos
       --images, --image      list only the pictures (also --pictures)
+      --audio                list only the sounds: wav, mp3, flac… (also --music)
       --start HOW            what coming back to this folder from another
                              workspace does: resume (the usual), fresh or
                              random, which also shuffles it now
@@ -687,7 +689,7 @@ fn is_switch(name: &str) -> bool {
     let switches = [
         "fullscreen", "window", "no-fullscreen", "borderless", "hide-pointer", "scale-down", "version-sort", "quiet",
         "auto-zoom", "no-auto-zoom", "keep-zoom-vp", "force-aliasing", "recursive", "reverse", "random",
-        "newest", "oldest", "videos", "video", "images", "image", "pictures", "picture",
+        "newest", "oldest", "videos", "video", "images", "image", "pictures", "picture", "sounds", "sound", "music",
         "cycle-once", "autoplay", "no-autoplay", "grid", "wall", "grid-titles", "no-grid-titles", "draw-filename", "draw-info", "draw-exif", "draw-actions", "filmstrip", "print-marked", "benchmark",
         "debug", "verbose", "info", "watch", "edit", "positions", "no-positions", "resume", "continue", "all", "latest", "subtitles", "no-subtitles", "seen", "no-seen", "animations", "no-animations", "hitches", "no-hitches", "hwdec", "no-hwdec", "gpu-video", "no-gpu-video", "precise-seeking", "no-precise-seeking", "dry-run", "list-right", "list-pinned",
     ];
@@ -834,6 +836,17 @@ fn parse_with(
                 });
                 continue;
             }
+            // A sound to convert to, if one is attached or the next word is
+            // one and no file of that name: jog --convert mp4 --audio opus x.mkv.
+            // Without one, only the sounds are listed: jog --audio music/.
+            if name == "audio" {
+                let is_codec = |text: &str| crate::transcode::Audio::parse(text).is_some() && !std::path::Path::new(text).exists();
+                match attached.clone().or_else(|| args.next_if(|next| next.to_str().is_some_and(is_codec)).and_then(|next| next.into_string().ok())) {
+                    Some(word) => apply(&mut options, &mut fullscreen, "audio", &mut || Ok(word.clone()))?,
+                    None => options.listing.only = Some(Only::Audio),
+                }
+                continue;
+            }
             let mut value = || -> Result<String, String> {
                 let next = attached.clone().or_else(|| args.next().and_then(|a| a.into_string().ok()));
                 next.ok_or_else(|| format!("option --{name} needs a value"))
@@ -912,6 +925,7 @@ fn apply(
         "newest" | "latest" => options.listing.sort = Some(Sort::Newest),
         "oldest" => options.listing.sort = Some(Sort::Oldest),
         "videos" | "video" => options.listing.only = Some(Only::Videos),
+        "sounds" | "sound" | "music" => options.listing.only = Some(Only::Audio),
         "images" | "image" | "pictures" | "picture" => options.listing.only = Some(Only::Pictures),
         "random" => options.listing.randomize = true,
         "reverse" => options.listing.reverse = true,
@@ -1230,6 +1244,17 @@ mod tests {
         let options = parse_args(&["-c", "a.png", "b.png"]).unwrap();
         assert_eq!((options.compare, options.paths.len()), (Some(CompareMode::Swipe), 2));
         assert!(parse_args(&["--compare=sideways", "a.png"]).is_err());
+    }
+
+    #[test]
+    fn audio_alone_lists_the_sounds_and_with_a_codec_converts() {
+        let options = parse_args(&["--audio", "music/"]).unwrap();
+        assert_eq!((options.listing.only, options.convert_audio, options.paths.len()), (Some(Only::Audio), None, 1));
+        let options = parse_args(&["--convert", "mp4", "--audio", "opus", "x.mkv"]).unwrap();
+        assert_eq!((options.listing.only, options.convert_audio.is_some(), options.paths.len()), (None, true, 1));
+        let options = parse_args(&["--audio=aac", "x.mkv"]).unwrap();
+        assert!(options.listing.only.is_none() && options.convert_audio.is_some());
+        assert_eq!(parse_args(&["--music"]).unwrap().listing.only, Some(Only::Audio));
     }
 
     #[test]

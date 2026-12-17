@@ -23,6 +23,8 @@ enum Term {
 #[derive(Clone, Copy)]
 enum Kind {
     Video,
+    /// A sound alone: also a `video`, as the player plays it.
+    Audio,
     Image,
     Gif,
     Marked,
@@ -87,6 +89,7 @@ impl Query {
                 if let Some(kind) = lower.strip_prefix("is:").or_else(|| lower.strip_prefix('#')) {
                     return Some(Term::Is(match kind {
                         "video" => Kind::Video,
+                        "audio" | "sound" | "music" => Kind::Audio,
                         "image" => Kind::Image,
                         "gif" => Kind::Gif,
                         "marked" => Kind::Marked,
@@ -196,7 +199,8 @@ impl Query {
                 Term::Without(finder) => finder.find(name.as_bytes()).is_none().then_some(0)?,
                 Term::Is(kind) => {
                     let is = match kind {
-                        Kind::Video => file.video,
+                        Kind::Video => file.video && !crate::files::is_audio(std::path::Path::new(file.name)),
+                        Kind::Audio => file.video && crate::files::is_audio(std::path::Path::new(file.name)),
                         Kind::Image => !file.video,
                         Kind::Gif => name.ends_with(".gif"),
                         Kind::Marked => file.marked,

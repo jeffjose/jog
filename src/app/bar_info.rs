@@ -35,7 +35,7 @@ fn episode_of(word: &str) -> Option<(u32, u32)> {
 }
 
 /// An audio codec as it is usually written.
-fn audio_name(codec: &str) -> String {
+pub(super) fn audio_name(codec: &str) -> String {
     match codec {
         "aac" => "AAC".to_string(),
         "ac3" => "AC-3".to_string(),
@@ -121,7 +121,7 @@ impl App {
             let deep = player.text("video-params/pixelformat").is_some_and(|format| ["p10", "p010", "p12", "p016"].iter().any(|deep| format.contains(deep)));
             details.push(if deep { format!("{codec} 10-bit") } else { codec });
         }
-        if let Some((w, h)) = number("width").zip(number("height")) {
+        if let Some((w, h)) = number("width").zip(number("height")).filter(|_| !files::is_audio(&self.files[id])) {
             details.push(format!("{w:.0}×{h:.0}"));
         }
         if let Some(rate) = number("container-fps").filter(|rate| *rate > 1.0) {

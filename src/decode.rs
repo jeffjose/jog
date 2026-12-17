@@ -511,6 +511,100 @@ fn video_still(path: &Path, thumbnail: bool) -> Result<Vec<u8>> {
 }
 
 fn video_still_scaled(path: &Path, thumbnail: bool, scale_to: Option<(u32, u32)>) -> Result<Vec<u8>> {
+    if files::is_audio(path) {
+        return sound_picture(path, thumbnail, scale_to);
+    }
+    // A video with no picture in it is a sound by another name: a tracker
+    // module's .mod, say.
+    frame_still(path, thumbnail, scale_to).or_else(|error| sound_picture(path, thumbnail, scale_to).map_err(|_| error))
+}
+
+/// How much of a sound its waveform is drawn from: an hour's podcast
+/// would otherwise be read whole for a picture.
+const WAVEFORM_SECONDS: &str = "900";
+
+/// The picture of a sound: the cover it carries, or else its waveform,
+/// drawn in the accent on black, as a BMP.
+fn sound_picture(path: &Path, thumbnail: bool, scale_to: Option<(u32, u32)>) -> Result<Vec<u8>> {
+    let fit = scale_to.map(|(w, h)| format!(",scale='min({w},iw)':'min({h},ih)':force_original_aspect_ratio=decrease"));
+    let run = |args: &[&str]| -> Option<Vec<u8>> {
+        let output = Command::new("ffmpeg").args(["-v", "error", "-nostdin", "-threads", "1"]).args(args).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
+        (!output.stdout.is_empty()).then_some(output.stdout)
+    };
+    let name = path.to_str().ok_or("a sound whose name is not text")?;
+    let cover = format!("format=bgr24{}", fit.as_deref().unwrap_or(""));
+    if let Some(cover) = run(&["-i", name, "-map", "0:v:0", "-frames:v", "1", "-vf", &cover, "-f", "image2pipe", "-c:v", "bmp", "-"]) {
+        return Ok(cover);
+    }
+    // The still shown before it plays is also written out, for the player
+    // to show while it does: the same picture, from the same reading.
+    let kept = (!thumbnail && scale_to.is_none()).then(|| waveform_path(path)).flatten();
+    let (w, h) = scale_to.unwrap_or(if thumbnail { (640, 360) } else { WAVEFORM_SIZE });
+    let graph = waveform_graph(w, h);
+    let bmp = match &kept {
+        Some(kept) => {
+            let partial = kept.with_extension("part.png");
+            let graph = format!("{graph},split[shown][kept]");
+            let partial_name = partial.to_str().unwrap_or_default();
+            let out = run(&["-t", WAVEFORM_SECONDS, "-i", name, "-lavfi", &graph, "-map", "[shown]", "-frames:v", "1", "-f", "image2pipe", "-c:v", "bmp", "-", "-map", "[kept]", "-frames:v", "1", "-update", "1", "-y", partial_name]);
+            let _ = std::fs::rename(&partial, kept);
+            out
+        }
+        None => run(&["-t", WAVEFORM_SECONDS, "-i", name, "-lavfi", &graph, "-frames:v", "1", "-f", "image2pipe", "-c:v", "bmp", "-"]),
+    };
+    bmp.ok_or_else(|| "ffmpeg could not read this sound".into())
+}
+
+/// The size a sound's waveform is drawn at to be shown whole.
+const WAVEFORM_SIZE: (u32, u32) = (1920, 1080);
+
+/// A waveform four fifths of the width and two fifths of the height of a
+/// picture of `w` by `h`, in the middle of it.
+fn waveform_graph(w: u32, h: u32) -> String {
+    let (w, h) = (w.max(64), h.max(36));
+    let (wave_w, wave_h) = ((w * 4 / 5).max(2), (h * 2 / 5).max(2));
+    format!("aformat=channel_layouts=mono,showwavespic=s={wave_w}x{wave_h}:colors=0x8FA4F0:scale=sqrt:draw=full,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,format=bgr24")
+}
+
+/// Where a sound's waveform is kept as a PNG: `<cache>/jog/waveforms/`,
+/// named for the file, its size and when it last changed.
+fn waveform_path(path: &Path) -> Option<std::path::PathBuf> {
+    use std::hash::{Hash, Hasher};
+    let meta = std::fs::metadata(path).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (path, meta.len(), meta.modified().ok()).hash(&mut hasher);
+    let dir = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| Some(std::path::PathBuf::from(std::env::var_os("HOME")?).join(".cache")))?
+        .join("jog/waveforms");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir.join(format!("{:016x}.png", hasher.finish())))
+}
+
+/// A sound's waveform as a PNG the player can show while it plays: the one
+/// kept when its still was made, or made now. Slow: never on the main
+/// thread.
+pub fn waveform_file(path: &Path) -> Option<std::path::PathBuf> {
+    let kept = waveform_path(path)?;
+    if kept.exists() {
+        return Some(kept);
+    }
+    let partial = kept.with_extension("made.png");
+    let (w, h) = WAVEFORM_SIZE;
+    let made = Command::new("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-threads", "1", "-t", WAVEFORM_SECONDS, "-i"])
+        .arg(path)
+        .args(["-lavfi", &waveform_graph(w, h), "-frames:v", "1", "-update", "1", "-y"])
+        .arg(&partial)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    (made && std::fs::rename(&partial, &kept).is_ok()).then_some(kept)
+}
+
+fn frame_still(path: &Path, thumbnail: bool, scale_to: Option<(u32, u32)>) -> Result<Vec<u8>> {
     let seeks: &[&str] = if thumbnail { &["1", "0"] } else { &["0"] };
     let filter = scale_to.map(|(w, h)| format!("scale='min({w},iw)':'min({h},ih)':force_original_aspect_ratio=decrease"));
     // One frame needs no decoding threads, and a quick look at the start

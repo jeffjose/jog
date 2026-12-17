@@ -579,6 +579,9 @@ impl App {
             match self.video.is_some() {
                 true => {
                     badges.extend(self.codec_name());
+                    if files::is_audio(&self.files[self.id()]) {
+                        badges.extend(self.player.as_ref().and_then(|player| player.text("audio-codec-name")).map(|codec| bar_info::audio_name(&codec)));
+                    }
                     badges.extend(self.hdr_badges());
                     // How many tracks there are to pick from, when more than one.
                     let (subs, audio) = self.video.as_ref().and_then(|video| video.tracks).unwrap_or((0, 0));
@@ -1563,6 +1566,10 @@ impl App {
 
     /// The codec of the video on view, as it is usually written.
     pub(super) fn codec_name(&self) -> Option<String> {
+        // A sound'"'"'s picture is its cover or waveform, not what it is.
+        if files::is_audio(&self.files[self.id()]) {
+            return None;
+        }
         let codec = self.player.as_ref()?.text("video-format")?;
         Some(match codec.as_str() {
             "hevc" => "HEVC".to_string(),
@@ -1579,7 +1586,9 @@ impl App {
     /// can be clicked, then the zoom and the size on disk.
     pub(super) fn info_line(&mut self) -> (Option<String>, String) {
         let size = self.current_meta().and_then(|meta| meta.size).map(meta::human_size);
-        let Some(native) = self.native() else { return (None, size.unwrap_or_default()) };
+        // A sound has no size to give, only that of its file.
+        let native = self.native().filter(|_| !files::is_audio(&self.files[self.id()]));
+        let Some(native) = native else { return (None, size.unwrap_or_default()) };
         // A video's frame rate, then how large it is drawn against its own
         // pixels: "at 141%".
         let mut line = String::new();

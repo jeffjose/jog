@@ -670,7 +670,8 @@ impl App {
     /// Whether the list on view holds both pictures and videos, so that
     /// narrowing it to one kind would leave something out.
     pub(super) fn mixed(&self) -> bool {
-        let mut kinds = self.list.iter().map(|id| files::is_video(&self.files[*id]));
+        let kind = |path: &Path| if files::is_audio(path) { 2 } else { u8::from(files::is_video(path)) };
+        let mut kinds = self.list.iter().map(|id| kind(&self.files[*id]));
         kinds.next().is_some_and(|first| kinds.any(|kind| kind != first))
     }
 

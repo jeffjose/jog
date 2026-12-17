@@ -343,6 +343,8 @@ pub enum Event {
     ListOpened(Result<playlist::Opened, String>),
     /// A path or address on the clipboard, for the Open box.
     OpenSuggested(String),
+    /// A sound's waveform, made to be shown while it plays.
+    Waveform(usize, PathBuf),
     ListAdded(Vec<PathBuf>),
     /// The files of the playlist that are not there.
     ListMissing(Vec<(usize, PathBuf)>),
@@ -3261,13 +3263,17 @@ impl App {
                 let picked = matches.first().copied();
                 self.keep_matches("is:marked".to_string(), matches, picked);
             }
-            // As `#image` or `#video` typed and kept, staying on the file
+            // As `#image`, `#video` or `#audio` typed and kept, staying on the file
             // on view if it is one of them.
-            OnlyImages | OnlyVideos => {
-                let typed = if command == OnlyVideos { "#video" } else { "#image" };
+            OnlyImages | OnlyVideos | OnlyAudio => {
+                let (typed, none) = match command {
+                    OnlyVideos => ("#video", "No videos"),
+                    OnlyAudio => ("#audio", "No sounds"),
+                    _ => ("#image", "No pictures"),
+                };
                 let (matches, _) = self.matching(typed);
                 if matches.is_empty() {
-                    return self.toast(if command == OnlyVideos { "No videos" } else { "No pictures" });
+                    return self.toast(none);
                 }
                 let picked = Some(self.id()).filter(|id| matches.contains(id)).or(matches.first().copied());
                 self.keep_matches(typed.to_string(), matches, picked);
@@ -4567,6 +4573,7 @@ impl App {
             Event::ListSaved(ticket) => self.list_saved(ticket),
             Event::ListOpened(opened) => self.list_opened(opened),
             Event::OpenSuggested(text) => self.open_suggested(text),
+            Event::Waveform(id, png) => self.show_waveform(id, &png),
             Event::ListAdded(found) => self.list_added(found, event_loop),
             Event::ListMissing(gone) => self.list_missing(gone),
             Event::FolderFound(ticket, at, found) => self.folder_found(ticket, at, found),

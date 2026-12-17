@@ -593,7 +593,29 @@ fn picture(path: &Path) -> Result<Facts, String> {
     if found.ultra_hdr {
         facts.hdr.push("Ultra HDR".to_string());
     }
+    // A format only ffmpeg reads, JPEG 2000 or PCX say: its size and name
+    // as ffprobe tells them.
+    if facts.width.is_none() {
+        if let Some((width, height, codec)) = probed_picture(path) {
+            (facts.width, facts.height) = (Some(width), Some(height));
+            facts.format = facts.format.or(Some(codec));
+        }
+    }
     Ok(facts)
+}
+
+fn probed_picture(path: &Path) -> Option<(u64, u64, String)> {
+    let args = ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,codec_name", "-print_format", "json"];
+    let output = crate::serve::ffprobe(&args, path).ok().filter(|output| output.status.success())?;
+    let probe: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let stream = probe["streams"].get(0)?;
+    let codec = stream["codec_name"].as_str()?;
+    let codec = match codec {
+        "jpeg2000" => "JPEG 2000".to_string(),
+        "svg" | "librsvg" => "SVG".to_string(),
+        other => other.to_uppercase(),
+    };
+    Some((stream["width"].as_u64()?, stream["height"].as_u64()?, codec))
 }
 
 /// A video, as ffprobe tells of it: its size as shown, length, codec,
