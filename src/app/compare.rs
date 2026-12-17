@@ -528,6 +528,8 @@ enum Hit {
     Mode(Mode),
     Swap,
     Zoom,
+    /// The numbers at the side, shown or put away.
+    Numbers,
     Close,
     Lock,
     Speed(u64),
@@ -540,6 +542,22 @@ enum Hit {
     Save,
     /// One of the two, by its name at the top: its menu.
     File(usize),
+}
+
+/// Whether the numbers show at the side: as the last Compare left them.
+fn numbers_kept() -> bool {
+    let file = crate::positions::state_dir().map(|dir| dir.join("compare"));
+    let said = file.and_then(|file| std::fs::read_to_string(file).ok()).unwrap_or_default();
+    !said.lines().any(|line| line.trim() == "numbers=no")
+}
+
+/// Kept for the next Compare, in this run or another.
+fn keep_numbers(shown: bool) {
+    let Some(file) = crate::positions::state_dir().map(|dir| dir.join("compare")) else { return };
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(file, if shown { "numbers=yes\n" } else { "numbers=no\n" });
 }
 
 /// The button held down on the pictures: a pan when it moves, a look
@@ -933,7 +951,7 @@ impl App {
             show_hot: true,
             hot: None,
             chrome: true,
-            numbers: true,
+            numbers: numbers_kept(),
             press: None,
             drawn: Vec::new(),
             place: [0; 4],
@@ -1229,7 +1247,10 @@ impl App {
                 }
             }
             Key::Character("g") if compare.mode == Mode::Difference => compare.gray = !compare.gray,
-            Key::Character("i") => compare.numbers = !compare.numbers,
+            Key::Character("i") => {
+                compare.numbers = !compare.numbers;
+                keep_numbers(compare.numbers);
+            }
             Key::Character("u") => {
                 compare.chrome = !compare.chrome;
                 if !compare.chrome {
@@ -1314,6 +1335,10 @@ impl App {
             }
             Some(Hit::Zoom) => {
                 self.compare_key(Key::Character("z"));
+                return;
+            }
+            Some(Hit::Numbers) => {
+                self.compare_key(Key::Character("i"));
                 return;
             }
             Some(Hit::Close) => self.compare = None,
@@ -1532,6 +1557,9 @@ impl App {
         let zoom = if compare.zoom.fit { "Fit".to_string() } else { compare.zoom_words() };
         let item = Item::Pill { words: zoom, key: "z", on: !compare.zoom.fit, hit: Hit::Zoom };
         right -= pad / 2 + item.width(text, px);
+        item.draw(canvas, text, px, right, py, pill_h, mouse, drawn);
+        let item = Item::Pill { words: "Numbers".to_string(), key: "i", on: compare.numbers, hit: Hit::Numbers };
+        right -= pad / 3 + item.width(text, px);
         item.draw(canvas, text, px, right, py, pill_h, mouse, drawn);
         right -= pad;
         canvas.fill(right, py + pad / 4, 1, pill_h - pad / 2, MENU_EDGE_COLOR);
