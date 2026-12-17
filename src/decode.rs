@@ -97,7 +97,7 @@ pub fn read(path: &Path, spec: Spec) -> Result<Source> {
             files::is_jpeg(path) && ultrahdr::is_ultra_hdr(&bytes),
         ),
     };
-    let Decoded { image, native, orientation, frames, delays } = decode_bytes(path, &bytes, spec.target, spec.transform, spec.thumbnail)?;
+    let Decoded { image, native, orientation, frames, delays } = decode_bytes(path, &bytes, spec.target, spec.transform, spec.thumbnail, Some(spec.background))?;
     // An Ultra HDR file's gain map, only once another rendition than the
     // ordinary one is asked for: reading it costs some milliseconds for
     // each such photo, which the ordinary picture has no use for. A
@@ -196,13 +196,13 @@ fn decode_file(path: &Path, target: Option<(u32, u32)>, thumbnail: bool) -> Resu
         return decode_bmp_fast(&ffmpeg_image(path)?).map(Decoded::still);
     }
     let bytes = files::read(path)?;
-    decode_bytes(path, &bytes, target, Transform::default(), thumbnail)
+    decode_bytes(path, &bytes, target, Transform::default(), thumbnail, None)
 }
 
 /// Decodes image bytes already read from `path`. Reuses PNG/WebP decoders
 /// instead of parsing headers twice when checking for animation, and uses
 /// JPEG IDCT sub-scaling when shrinking a JPEG significantly.
-fn decode_bytes(path: &Path, bytes: &[u8], target: Option<(u32, u32)>, user_transform: Transform, thumbnail: bool) -> Result<Decoded> {
+fn decode_bytes(path: &Path, bytes: &[u8], target: Option<(u32, u32)>, user_transform: Transform, thumbnail: bool, flatten_bg: Option<u32>) -> Result<Decoded> {
     if files::is_heif(path) {
         // An ffmpeg new enough reads these too, where libheif is missing.
         let image = heif::decode(bytes).map(|image| (image, Orientation::NoTransforms));
@@ -222,6 +222,16 @@ fn decode_bytes(path: &Path, bytes: &[u8], target: Option<(u32, u32)>, user_tran
             }
         }
     }
+    // Direct magic-byte dispatch for PNG and WebP (avoids generic format guessing).
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        if let Some(still) = crate::pngfast::decode(bytes, flatten_bg) {
+            return Ok(Decoded::still(still));
+        }
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        if let Some(decoded) = decode_webp_fast(bytes, target, user_transform, thumbnail) {
+            return Ok(decoded);
+        }
+    }
     // TGA has no signature and ICO's is ambiguous, so the content is not
     // always enough to tell the format; the extension settles it.
     let format = match jog_codec::guess(bytes) {
@@ -235,15 +245,20 @@ fn decode_bytes(path: &Path, bytes: &[u8], target: Option<(u32, u32)>, user_tran
                 return Ok(decoded);
             }
         }
-        Png => match jog_codec::png(bytes)? {
-            Picture::Still(still) => return Ok(Decoded::still(still)),
-            Picture::Moving(frames) => {
-                if let Some(decoded) = decode_animation(frames)? {
-                    return Ok(decoded);
-                }
-                return Ok(Decoded::still(jog_codec::png_still(bytes)?));
+        Png => {
+            if let Some(still) = crate::pngfast::decode(bytes, flatten_bg) {
+                return Ok(Decoded::still(still));
             }
-        },
+            match jog_codec::png(bytes)? {
+                Picture::Still(still) => return Ok(Decoded::still(still)),
+                Picture::Moving(frames) => {
+                    if let Some(decoded) = decode_animation(frames)? {
+                        return Ok(decoded);
+                    }
+                    return Ok(Decoded::still(jog_codec::png_still(bytes)?));
+                }
+            }
+        }
         WebP => {
             // Static WebP decoded via libwebp (C + SIMD + multi-threaded +
             // zero-copy external buffer, plus native downscaling for thumbnails);
@@ -669,7 +684,7 @@ fn jpeg_size(data: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// Orientation tag from the first IFD of a TIFF-structured file.
-fn tiff_orientation(bytes: &[u8]) -> Option<Orientation> {
+pub(crate) fn tiff_orientation(bytes: &[u8]) -> Option<Orientation> {
     let big_endian = match bytes.get(..2)? {
         b"II" => false,
         b"MM" => true,
@@ -917,7 +932,7 @@ fn flatten_rgba_slice(raw: &[u8], width: u32, height: u32, background: u32) -> R
 }
 
 #[inline]
-fn flatten_rgba_row(src_row: &[u8], dst_row: &mut [std::mem::MaybeUninit<u8>], bg: [u8; 3]) {
+pub(crate) fn flatten_rgba_row(src_row: &[u8], dst_row: &mut [std::mem::MaybeUninit<u8>], bg: [u8; 3]) {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") && src_row.len() >= 40 {

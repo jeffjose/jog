@@ -88,7 +88,7 @@ impl Remote {
 }
 
 /// Where the mounts are. `JOG_MOUNTS` puts them elsewhere, for the tests.
-pub fn root() -> PathBuf {
+fn compute_root() -> PathBuf {
     if let Some(dir) = std::env::var_os("JOG_MOUNTS").filter(|dir| !dir.is_empty()) {
         return dir.into();
     }
@@ -100,9 +100,29 @@ pub fn root() -> PathBuf {
     base.join("mnt")
 }
 
+#[cfg(not(test))]
+fn root_ref() -> &'static Path {
+    static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(compute_root).as_path()
+}
+
+pub fn root() -> PathBuf {
+    #[cfg(not(test))]
+    {
+        root_ref().to_path_buf()
+    }
+    #[cfg(test)]
+    {
+        compute_root()
+    }
+}
+
 /// The host and the path over there of a local path in a mount.
 pub fn split(path: &Path) -> Option<(String, PathBuf)> {
-    let rest = path.strip_prefix(root()).ok()?;
+    #[cfg(not(test))]
+    let rest = path.strip_prefix(root_ref()).ok()?;
+    #[cfg(test)]
+    let rest = path.strip_prefix(compute_root()).ok()?;
     let mut parts = rest.components();
     let host = parts.next()?.as_os_str().to_str()?.to_string();
     if host.starts_with('.') {

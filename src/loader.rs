@@ -99,7 +99,10 @@ struct Slot {
 
 impl Slot {
     fn bytes(&self) -> usize {
-        self.frame.as_ref().map_or(0, |frame| frame.pixels.len() * 4)
+        self.frame.as_ref().map_or(0, |frame| {
+            let anim = frame.animation.as_ref().map_or(0, |a| a.frames.iter().map(|f| f.len() * 4).sum());
+            frame.pixels.len() * 4 + anim
+        })
     }
 }
 

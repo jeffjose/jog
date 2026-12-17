@@ -1405,7 +1405,7 @@ pub struct App {
     compare_ticket: u64,
     /// The picture each file carries (an upscale's original, written in
     /// by comfyx), taken out for Compare: a file of its own, never listed.
-    carried: HashMap<usize, usize>,
+    carried: HashMap<usize, Option<usize>>,
     preview_id: Option<usize>,
     preview_frame: Option<Frame>,
     /// Where along the seek bar the pointer is, from 0 to 1, while over it.

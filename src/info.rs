@@ -383,10 +383,8 @@ pub fn print(paths: &[PathBuf], asked: &Asked) -> bool {
             // something else.
             let dim = std::io::stdout().is_terminal();
             use std::io::Write;
-            let mut out = std::io::BufWriter::new(std::io::stdout().lock());
-            for line in table(rows, dim) {
-                let _ = writeln!(out, "{line}");
-            }
+            let mut out = std::io::BufWriter::with_capacity(64 << 10, std::io::stdout().lock());
+            let _ = write_table(rows, dim, &mut out);
             let _ = out.flush();
         }
     }
@@ -416,57 +414,77 @@ fn shortened(name: &str) -> String {
     chars[..head].iter().chain(['…'].iter()).chain(chars[chars.len() - tail..].iter()).collect()
 }
 
-/// The table's lines: a heading, then a line for each file, the name
-/// first. A column no file has anything in is left out.
-fn table(rows: &[(String, Facts)], dim: bool) -> Vec<String> {
+/// Writes the formatted table directly into `out`, avoiding allocating a
+/// `Vec<String>` of all rows and parallelizing cell formatting for large tables.
+fn write_table(rows: &[(String, Facts)], dim: bool, out: &mut impl std::io::Write) -> std::io::Result<()> {
     let width = |text: &str| if text.is_ascii() { text.len() } else { text.chars().count() };
-    let names: Vec<String> = rows.iter().map(|(name, _)| shortened(name)).collect();
-    let cells: Vec<[String; 10]> = rows.iter().map(|(_, facts)| std::array::from_fn(|i| (COLUMNS[i].cell)(facts))).collect();
+    let (names, cells): (Vec<String>, Vec<[String; 10]>) = if rows.len() >= 128 {
+        let names = rows.par_iter().map(|(name, _)| shortened(name)).collect();
+        let cells = rows.par_iter().map(|(_, facts)| std::array::from_fn(|i| (COLUMNS[i].cell)(facts))).collect();
+        (names, cells)
+    } else {
+        let names = rows.iter().map(|(name, _)| shortened(name)).collect();
+        let cells = rows.iter().map(|(_, facts)| std::array::from_fn(|i| (COLUMNS[i].cell)(facts))).collect();
+        (names, cells)
+    };
     let used: Vec<usize> = (0..COLUMNS.len()).filter(|&at| cells.iter().any(|row| !row[at].is_empty())).collect();
     let widths: Vec<usize> = used.iter().map(|&at| cells.iter().map(|row| width(&row[at])).max().unwrap_or(0).max(width(COLUMNS[at].heading))).collect();
     let name_width = names.iter().map(|name| width(name)).max().unwrap_or(0).max(width("Name"));
     let row_cap = name_width + 2 + widths.iter().map(|w| w + 2).sum::<usize>();
-    let push_spaces = |out: &mut String, n: usize| {
+    let push_spaces = |buf: &mut String, n: usize| {
         const SPACES: &str = "                                                                ";
         let mut left = n;
         while left > 0 {
             let take = left.min(SPACES.len());
-            out.push_str(&SPACES[..take]);
+            buf.push_str(&SPACES[..take]);
             left -= take;
         }
     };
-    let line = |texts: &[&str], name: &str| {
-        let mut out = String::with_capacity(row_cap);
-        out.push_str(name);
-        push_spaces(&mut out, name_width - width(name) + 2);
+    let mut line_buf = String::with_capacity(row_cap + 16);
+    let format_line = |buf: &mut String, texts: &[&str], name: &str| {
+        buf.clear();
+        buf.push_str(name);
+        push_spaces(buf, name_width - width(name) + 2);
         for ((&at, &w), &text) in used.iter().zip(&widths).zip(texts) {
             let pad = w - width(text);
             if COLUMNS[at].right {
-                push_spaces(&mut out, pad);
-                out.push_str(text);
-                out.push_str("  ");
+                push_spaces(buf, pad);
+                buf.push_str(text);
+                buf.push_str("  ");
             } else {
-                out.push_str(text);
-                push_spaces(&mut out, pad + 2);
+                buf.push_str(text);
+                push_spaces(buf, pad + 2);
             }
         }
-        let trimmed = out.trim_end().len();
-        out.truncate(trimmed);
-        out
+        let trimmed = buf.trim_end().len();
+        buf.truncate(trimmed);
     };
     let headings: Vec<&str> = used.iter().map(|&at| COLUMNS[at].heading).collect();
-    let heading = line(&headings, "Name");
-    let mut lines = Vec::with_capacity(rows.len() + 1);
-    lines.push(if dim { format!("\x1b[2m{heading}\x1b[0m") } else { heading });
+    format_line(&mut line_buf, &headings, "Name");
+    if dim {
+        writeln!(out, "\x1b[2m{line_buf}\x1b[0m")?;
+    } else {
+        writeln!(out, "{line_buf}")?;
+    }
     let mut texts = Vec::with_capacity(used.len());
     for (name, row) in names.iter().zip(&cells) {
         texts.clear();
         for &at in &used {
             texts.push(row[at].as_str());
         }
-        lines.push(line(&texts, name));
+        format_line(&mut line_buf, &texts, name);
+        writeln!(out, "{line_buf}")?;
     }
-    lines
+    Ok(())
+}
+
+/// The table's lines: a heading, then a line for each file, the name
+/// first. A column no file has anything in is left out.
+#[cfg(test)]
+fn table(rows: &[(String, Facts)], dim: bool) -> Vec<String> {
+    let mut bytes = Vec::new();
+    let _ = write_table(rows, dim, &mut bytes);
+    String::from_utf8_lossy(&bytes).lines().map(str::to_string).collect()
 }
 
 /// What ffprobe said of videos before, by path, with the file's length and

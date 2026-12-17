@@ -37,8 +37,8 @@ pub struct GamutMask {
 /// knows to be wider: BT.2020, or Display P3.
 fn to_709(primaries: &str) -> Option<[[f32; 3]; 3]> {
     // As mpv names them (bt.2020, display-p3), or ffmpeg (bt2020, smpte432).
-    match primaries.replace('.', "").as_str() {
-        "bt2020" => Some([[1.6605, -0.5876, -0.0728], [-0.1246, 1.1329, -0.0083], [-0.0182, -0.1006, 1.1187]]),
+    match primaries {
+        "bt2020" | "bt.2020" => Some([[1.6605, -0.5876, -0.0728], [-0.1246, 1.1329, -0.0083], [-0.0182, -0.1006, 1.1187]]),
         "smpte432" | "display-p3" => Some([[1.2249, -0.2247, 0.0], [-0.0420, 1.0419, 0.0], [-0.0197, -0.0786, 1.0979]]),
         _ => None,
     }
@@ -184,15 +184,30 @@ impl App {
         if x1 <= x0 || y1 <= y0 {
             return None;
         }
-        pixels.par_chunks_mut(w as usize).enumerate().skip(y0 as usize).take((y1 - y0) as usize).for_each(|(y, row)| {
-            let my = ((y as i32 - layout.y) as i64 * i64::from(mask.height) / i64::from(layout.height.max(1))).clamp(0, i64::from(mask.height) - 1) as usize;
-            for x in x0..x1 {
-                let mx = ((x - layout.x) as i64 * i64::from(mask.width) / i64::from(layout.width.max(1))).clamp(0, i64::from(mask.width) - 1) as usize;
-                if mask.outside[my * mask.width as usize + mx] {
+        let stride = w as usize;
+        let mw = mask.width as usize;
+        let lw = i64::from(layout.width.max(1));
+        let lh = i64::from(layout.height.max(1));
+        let max_mx = i64::from(mask.width) - 1;
+        let max_my = i64::from(mask.height) - 1;
+        let mx_lut: Vec<usize> = (x0..x1)
+            .map(|x| ((x - layout.x) as i64 * i64::from(mask.width) / lw).clamp(0, max_mx) as usize)
+            .collect();
+        let x0_u = x0 as usize;
+        let x1_u = x1 as usize;
+        let y0_u = y0 as usize;
+        pixels[y0_u * stride..y1 as usize * stride].par_chunks_mut(stride).enumerate().for_each(|(dy, row)| {
+            let y = y0 + dy as i32;
+            let my = ((y - layout.y) as i64 * i64::from(mask.height) / lh).clamp(0, max_my) as usize;
+            let mask_row = &mask.outside[my * mw..(my + 1) * mw];
+            for (pixel, &mx) in row[x0_u..x1_u].iter_mut().zip(&mx_lut) {
+                if mask_row[mx] {
                     // Magenta, two parts in three over the picture.
-                    let pixel = &mut row[x as usize];
-                    let blend = |shift: u32, toward: u32| ((*pixel >> shift & 0xFF) / 3 + toward * 2 / 3) << shift;
-                    *pixel = blend(16, 0xFF) | blend(8, 0x00) | blend(0, 0xFF);
+                    let px = *pixel;
+                    let r = ((px >> 16 & 0xFF) / 3 + 0xFF * 2 / 3) << 16;
+                    let g = ((px >> 8 & 0xFF) / 3) << 8;
+                    let b = (px & 0xFF) / 3 + 0xFF * 2 / 3;
+                    *pixel = r | g | b;
                 }
             }
         });

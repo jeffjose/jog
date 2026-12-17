@@ -47,7 +47,12 @@ impl Seen {
     /// Whether `file` has been watched. A file of another size under the
     /// same name is another video.
     pub fn has(&self, file: &Path) -> bool {
-        identify(file).is_some_and(|(path, size)| self.seen.get(&path) == Some(&size))
+        if self.seen.is_empty() {
+            return false;
+        }
+        let Ok(path) = std::path::absolute(file) else { return false };
+        let Some(&want) = self.seen.get(&path) else { return false };
+        std::fs::metadata(file).is_ok_and(|meta| meta.len() == want)
     }
 
     /// Records that `file` has been watched.

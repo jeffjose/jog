@@ -289,15 +289,41 @@ fn picture_of(black: &[u32], opacity: Opacity, width: usize, [left, top, w, h]: 
             match opacity {
                 Opacity::Kept(alpha) => {
                     let arow = &alpha[from..from + out.len()];
-                    for ((pixel, &b), &a_u8) in out.iter_mut().zip(brow).zip(arow) {
-                        if a_u8 == 0 {
+                    let n = out.len();
+                    let mut i = 0usize;
+                    while i + 8 <= n {
+                        let word = u64::from_ne_bytes([
+                            arow[i], arow[i + 1], arow[i + 2], arow[i + 3],
+                            arow[i + 4], arow[i + 5], arow[i + 6], arow[i + 7],
+                        ]);
+                        if word == 0 {
+                            i += 8;
                             continue;
                         }
-                        let a = u32::from(a_u8);
-                        let r = (b >> 16 & 255).min(a);
-                        let g = (b >> 8 & 255).min(a);
-                        let bl = (b & 255).min(a);
-                        *pixel = a << 24 | r << 16 | g << 8 | bl;
+                        for k in 0..8 {
+                            let a_u8 = arow[i + k];
+                            if a_u8 != 0 {
+                                let b = brow[i + k];
+                                let a = u32::from(a_u8);
+                                let r = (b >> 16 & 255).min(a);
+                                let g = (b >> 8 & 255).min(a);
+                                let bl = (b & 255).min(a);
+                                out[i + k] = a << 24 | r << 16 | g << 8 | bl;
+                            }
+                        }
+                        i += 8;
+                    }
+                    while i < n {
+                        let a_u8 = arow[i];
+                        if a_u8 != 0 {
+                            let b = brow[i];
+                            let a = u32::from(a_u8);
+                            let r = (b >> 16 & 255).min(a);
+                            let g = (b >> 8 & 255).min(a);
+                            let bl = (b & 255).min(a);
+                            out[i] = a << 24 | r << 16 | g << 8 | bl;
+                        }
+                        i += 1;
                     }
                 }
                 Opacity::White(white) => {

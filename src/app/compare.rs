@@ -191,25 +191,30 @@ fn hotspots(raw: &[u8], (w, h): (u32, u32)) -> Vec<Hot> {
 /// to yellow, or in gray.
 fn difference(raw: &[u8], (w, h): (u32, u32), amp: u32, gray: bool) -> Frame {
     use rayon::prelude::*;
-    let lut: Vec<u32> = (0..256u32)
-        .map(|value| {
-            let level = (value * amp).min(255);
-            match gray {
-                true => level << 16 | level << 8 | level,
-                false if level < 128 => ui::mix(0x000000, 0x3E63DD, level * 2),
-                false => ui::mix(0x3E63DD, 0xFFD166, (level - 128) * 2),
-            }
-        })
-        .collect();
-    let pixels: Vec<u32> = raw.par_iter().map(|value| lut[*value as usize]).collect();
+    let lut: [u32; 256] = std::array::from_fn(|i| {
+        let level = (i as u32 * amp).min(255);
+        match gray {
+            true => level << 16 | level << 8 | level,
+            false if level < 128 => ui::mix(0x000000, 0x3E63DD, level * 2),
+            false => ui::mix(0x3E63DD, 0xFFD166, (level - 128) * 2),
+        }
+    });
+    let len = raw.len();
+    let mut pixels: Vec<u32> = Vec::with_capacity(len);
+    let spare = &mut pixels.spare_capacity_mut()[..len];
+    spare.par_chunks_mut(1 << 15).zip(raw.par_chunks(1 << 15)).for_each(|(dst, src)| {
+        for (d, &v) in dst.iter_mut().zip(src) {
+            d.write(lut[v as usize]);
+        }
+    });
+    // SAFETY: Every element in `0..len` was initialized above.
+    unsafe { pixels.set_len(len) };
     Frame::still(w, h, (w, h), pixels)
 }
 
-/// A picture as it is drawn: a pixel to a word.
+/// A picture as it is drawn: a pixel to a word (AVX2 accelerated).
 fn frame_of(image: &RgbImage) -> Frame {
-    use rayon::prelude::*;
-    let pixels: Vec<u32> = image.as_raw().par_chunks_exact(3).map(|p| u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2])).collect();
-    Frame::still(image.width(), image.height(), image.dimensions(), pixels)
+    Frame::still(image.width(), image.height(), image.dimensions(), crate::decode::to_pixels(image))
 }
 
 /// A picture and its halvings, each half the size of the one before, down
@@ -242,19 +247,34 @@ impl std::ops::Deref for Mips {
 }
 
 /// A picture half the size, each pixel the mean of the four it stands for.
+/// Uses SWAR two-channel-at-a-time arithmetic (bit-exact `(sum + 2) >> 2`)
+/// into an uninitialized buffer to avoid zero-fill page faults.
 fn halve(frame: &Frame) -> Frame {
     use rayon::prelude::*;
     let (w, h) = (frame.width / 2, frame.height / 2);
-    let sw = frame.width as usize;
-    let mut pixels = vec![0u32; w as usize * h as usize];
-    pixels.par_chunks_exact_mut(w.max(1) as usize).enumerate().for_each(|(y, row)| {
-        let (upper, lower) = (&frame.pixels[2 * y * sw..][..sw], &frame.pixels[(2 * y + 1) * sw..][..sw]);
+    let (wu, hu, sw) = (w as usize, h as usize, frame.width as usize);
+    let len = wu * hu;
+    if len == 0 {
+        return Frame::still(w, h, (w, h), Vec::new());
+    }
+    let mut pixels: Vec<u32> = Vec::with_capacity(len);
+    let spare = &mut pixels.spare_capacity_mut()[..len];
+    let src = &frame.pixels;
+    spare.par_chunks_exact_mut(wu).enumerate().for_each(|(y, row)| {
+        let upper = &src[2 * y * sw..2 * y * sw + wu * 2];
+        let lower = &src[(2 * y + 1) * sw..(2 * y + 1) * sw + wu * 2];
         for (x, pixel) in row.iter_mut().enumerate() {
-            let four = [upper[2 * x], upper[2 * x + 1], lower[2 * x], lower[2 * x + 1]];
-            let mean = |shift: u32| (four.iter().map(|p| p >> shift & 0xFF).sum::<u32>() + 2) / 4 << shift;
-            *pixel = mean(16) | mean(8) | mean(0);
+            let p0 = upper[2 * x];
+            let p1 = upper[2 * x + 1];
+            let p2 = lower[2 * x];
+            let p3 = lower[2 * x + 1];
+            let rb = (((p0 & 0x00FF_00FF) + (p1 & 0x00FF_00FF) + (p2 & 0x00FF_00FF) + (p3 & 0x00FF_00FF) + 0x0002_0002) >> 2) & 0x00FF_00FF;
+            let g = (((p0 & 0x0000_FF00) + (p1 & 0x0000_FF00) + (p2 & 0x0000_FF00) + (p3 & 0x0000_FF00) + 0x0000_0200) >> 2) & 0x0000_FF00;
+            pixel.write(rb | g);
         }
     });
+    // SAFETY: Every element in `0..len` was initialized above.
+    unsafe { pixels.set_len(len) };
     Frame::still(w, h, (w, h), pixels)
 }
 
@@ -263,22 +283,53 @@ fn halve(frame: &Frame) -> Frame {
 /// did shows as it is; smaller, blended from the nearest halving.
 fn sample(mips: &Mips, shown: [f64; 4], (w, h): (i32, i32)) -> Vec<u32> {
     use rayon::prelude::*;
-    let mut out = vec![0u32; w.max(0) as usize * h.max(0) as usize];
     if w <= 0 || h <= 0 || shown[2] <= 0.0 || shown[3] <= 0.0 {
-        return out;
+        return vec![0u32; w.max(0) as usize * h.max(0) as usize];
     }
+    let (wu, hu) = (w as usize, h as usize);
+    let len = wu * hu;
+    let mut out: Vec<u32> = Vec::with_capacity(len);
+    let spare = &mut out.spare_capacity_mut()[..len];
     let scale = f64::from(w) / shown[2];
     if scale >= 1.0 {
         let source = &mips.0[0];
         let (sw, sh) = (source.width as usize, source.height as usize);
-        let columns: Vec<usize> = (0..w as usize).map(|x| ((shown[0] + (x as f64 + 0.5) / scale) as usize).min(sw - 1)).collect();
-        out.par_chunks_exact_mut(w as usize).enumerate().for_each(|(y, row)| {
-            let sy = ((shown[1] + (y as f64 + 0.5) * shown[3] / f64::from(h)) as usize).min(sh - 1);
-            let from = &source.pixels[sy * sw..][..sw];
-            for (pixel, x) in row.iter_mut().zip(&columns) {
-                *pixel = from[*x];
+        let columns: Vec<u32> = (0..wu).map(|x| ((shown[0] + (x as f64 + 0.5) / scale) as usize).min(sw - 1) as u32).collect();
+        let band_rows = 8usize;
+        spare.par_chunks_mut(wu * band_rows).enumerate().for_each(|(band, chunk)| {
+            let y_base = band * band_rows;
+            let mut prev_sy = usize::MAX;
+            let mut prev_off = 0usize;
+            for dy in 0..chunk.len() / wu {
+                let y = y_base + dy;
+                let off = dy * wu;
+                let sy = ((shown[1] + (y as f64 + 0.5) * shown[3] / f64::from(h)) as usize).min(sh - 1);
+                if sy == prev_sy {
+                    // SAFETY: `prev_off..prev_off+wu` was initialized on a prior iteration of this band.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            chunk.as_ptr().add(prev_off),
+                            chunk.as_mut_ptr().add(off),
+                            wu,
+                        );
+                    }
+                    continue;
+                }
+                let from = &source.pixels[sy * sw..sy * sw + sw];
+                let row = &mut chunk[off..off + wu];
+                // SAFETY: Every column index is clamped `< sw == from.len()`.
+                unsafe {
+                    let sptr = from.as_ptr();
+                    for (pixel, &cx) in row.iter_mut().zip(&columns) {
+                        pixel.write(*sptr.add(cx as usize));
+                    }
+                }
+                prev_sy = sy;
+                prev_off = off;
             }
         });
+        // SAFETY: Every element in `0..len` was initialized above.
+        unsafe { out.set_len(len) };
         return out;
     }
     let level = (((1.0 / scale).log2().floor()) as usize).min(mips.0.len() - 1);
@@ -292,14 +343,33 @@ fn sample(mips: &Mips, shown: [f64; 4], (w, h): (i32, i32)) -> Vec<u32> {
         let first = at as usize;
         (first, (first + 1).min(most - 1), ((at - first as f64) * 256.0) as u32)
     };
-    let columns: Vec<(usize, usize, u32)> = (0..w as usize).map(|x| between(shown[0] + (x as f64 + 0.5) * shown[2] / f64::from(w), sw)).collect();
-    out.par_chunks_exact_mut(w as usize).enumerate().for_each(|(y, row)| {
-        let (top, bottom, down) = between(shown[1] + (y as f64 + 0.5) * shown[3] / f64::from(h), sh);
-        let (upper, lower) = (&source.pixels[top * sw..][..sw], &source.pixels[bottom * sw..][..sw]);
-        for (pixel, &(left, right, across)) in row.iter_mut().zip(&columns) {
-            *pixel = ui::mix(ui::mix(upper[left], upper[right], across), ui::mix(lower[left], lower[right], across), down);
+    let columns: Vec<(u32, u32, u32)> = (0..wu)
+        .map(|x| {
+            let (l, r, a) = between(shown[0] + (x as f64 + 0.5) * shown[2] / f64::from(w), sw);
+            (l as u32, r as u32, a)
+        })
+        .collect();
+    let band_rows = 8usize;
+    spare.par_chunks_mut(wu * band_rows).enumerate().for_each(|(band, chunk)| {
+        let y_base = band * band_rows;
+        for (dy, row) in chunk.chunks_exact_mut(wu).enumerate() {
+            let y = y_base + dy;
+            let (top, bottom, down) = between(shown[1] + (y as f64 + 0.5) * shown[3] / f64::from(h), sh);
+            let upper = &source.pixels[top * sw..top * sw + sw];
+            let lower = &source.pixels[bottom * sw..bottom * sw + sw];
+            // SAFETY: `left` and `right` are clamped `< sw`.
+            unsafe {
+                let uptr = upper.as_ptr();
+                let lptr = lower.as_ptr();
+                for (pixel, &(left, right, across)) in row.iter_mut().zip(&columns) {
+                    let (li, ri) = (left as usize, right as usize);
+                    pixel.write(ui::mix(ui::mix(*uptr.add(li), *uptr.add(ri), across), ui::mix(*lptr.add(li), *lptr.add(ri), across), down));
+                }
+            }
         }
     });
+    // SAFETY: Every element in `0..len` was initialized above.
+    unsafe { out.set_len(len) };
     out
 }
 
@@ -882,17 +952,21 @@ impl App {
     /// to the cache, and kept off the list. None for a video, or a file
     /// that carries nothing.
     fn carried_of(&mut self, id: usize) -> Option<usize> {
-        if let Some(had) = self.carried.get(&id) {
-            return Some(*had);
+        if let Some(&had) = self.carried.get(&id) {
+            return had;
         }
         if files::is_video(&self.files[id]) {
+            self.carried.insert(id, None);
             return None;
         }
-        let path = crate::carried::extract(&self.files[id])?;
+        let Some(path) = crate::carried::extract(&self.files[id]) else {
+            self.carried.insert(id, None);
+            return None;
+        };
         let carried = self.files.len();
         self.loader.add_file(path.clone());
         self.files.push(path);
-        self.carried.insert(id, carried);
+        self.carried.insert(id, Some(carried));
         Some(carried)
     }
 
@@ -922,7 +996,7 @@ impl App {
 
     /// A file taken out of another for Compare, shown though not listed.
     fn is_carried(&self, id: usize) -> bool {
-        self.carried.values().any(|had| *had == id)
+        self.carried.values().any(|had| *had == Some(id))
     }
 
     pub fn compare_on_open(&mut self, mode: Mode) -> bool {

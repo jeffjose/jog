@@ -28,9 +28,30 @@ pub fn first_input(path: &Path) -> Option<(String, Vec<u8>)> {
         let length = u32::from_be_bytes(head[..4].try_into().ok()?) as u64;
         match &head[4..] {
             kind if kind == CHUNK => {
-                let mut body = vec![0u8; usize::try_from(length).ok()?];
-                file.read_exact(&mut body).ok()?;
-                return first_of(&body);
+                // Read only the JSON index header and the first carried image's bytes,
+                // skipping any subsequent images stored in the same `cxIn` chunk.
+                let chunk_len = usize::try_from(length).ok()?;
+                if chunk_len < 4 {
+                    return None;
+                }
+                let mut n_bytes = [0u8; 4];
+                file.read_exact(&mut n_bytes).ok()?;
+                let n = u32::from_be_bytes(n_bytes) as usize;
+                if 4usize.checked_add(n)? > chunk_len {
+                    return None;
+                }
+                let mut idx_bytes = vec![0u8; n];
+                file.read_exact(&mut idx_bytes).ok()?;
+                let index: serde_json::Value = serde_json::from_slice(&idx_bytes).ok()?;
+                let first = index.as_array()?.first()?;
+                let name = first.get("name")?.as_str()?.to_string();
+                let size = usize::try_from(first.get("size")?.as_u64()?).ok()?;
+                if 4usize.checked_add(n)?.checked_add(size)? > chunk_len {
+                    return None;
+                }
+                let mut image = vec![0u8; size];
+                file.read_exact(&mut image).ok()?;
+                return Some((name, image));
             }
             b"IEND" => return None,
             _ => {
@@ -38,15 +59,6 @@ pub fn first_input(path: &Path) -> Option<(String, Vec<u8>)> {
             }
         }
     }
-}
-
-fn first_of(body: &[u8]) -> Option<(String, Vec<u8>)> {
-    let n = u32::from_be_bytes(body.get(..4)?.try_into().ok()?) as usize;
-    let index: serde_json::Value = serde_json::from_slice(body.get(4..4 + n)?).ok()?;
-    let first = index.as_array()?.first()?;
-    let name = first.get("name")?.as_str()?.to_string();
-    let size = usize::try_from(first.get("size")?.as_u64()?).ok()?;
-    Some((name, body.get(4 + n..4 + n + size)?.to_vec()))
 }
 
 /// The picture `path` carries, written out where it can be opened:

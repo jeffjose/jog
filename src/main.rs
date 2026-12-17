@@ -18,6 +18,7 @@ mod meta;
 mod mpv;
 mod ops;
 mod picmeta;
+mod pngfast;
 mod colorinfo;
 mod options;
 mod positions;

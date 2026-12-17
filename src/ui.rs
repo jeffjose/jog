@@ -480,26 +480,39 @@ impl<'a> Canvas<'a> {
 
     /// Paints `color` over the corners of a rectangle, outside a curve of
     /// `radius`, so that what was drawn in it has rounded corners. `color`
-    /// is whatever lies behind it. Uses 4-way corner symmetry to cut distance
-    /// math by 4x.
+    /// is whatever lies behind it. Uses 4-way corner symmetry and caches the
+    /// corner coverage mask for the active radius so grids never recompute
+    /// thousands of `sqrt`s per frame.
     pub fn round_off(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32) {
         let radius = radius.min(w / 2).min(h / 2);
         if radius <= 0 {
             return;
         }
-        let r = f64::from(radius);
-        for dy in 0..radius {
-            let yd = (r - (f64::from(dy) + 0.5)).max(0.0);
-            let yd2 = yd * yd;
-            for dx in 0..radius {
-                let xd = (r - (f64::from(dx) + 0.5)).max(0.0);
-                let outside = (xd * xd + yd2).sqrt() - r;
-                let inside = (0.5 - outside).clamp(0.0, 1.0);
-                let amt = ((1.0 - inside) * 256.0) as u32;
-                if amt == 0 {
-                    // Further right along this corner row is even further inside.
-                    break;
+        std::thread_local! {
+            static CORNER: std::cell::RefCell<(i32, Vec<(i32, i32, u32)>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+        }
+        CORNER.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.0 != radius {
+                cache.0 = radius;
+                cache.1.clear();
+                let r = f64::from(radius);
+                for dy in 0..radius {
+                    let yd = (r - (f64::from(dy) + 0.5)).max(0.0);
+                    let yd2 = yd * yd;
+                    for dx in 0..radius {
+                        let xd = (r - (f64::from(dx) + 0.5)).max(0.0);
+                        let outside = (xd * xd + yd2).sqrt() - r;
+                        let inside = (0.5 - outside).clamp(0.0, 1.0);
+                        let amt = ((1.0 - inside) * 256.0) as u32;
+                        if amt == 0 {
+                            break;
+                        }
+                        cache.1.push((dx, dy, amt));
+                    }
                 }
+            }
+            for &(dx, dy, amt) in &cache.1 {
                 let (lx, rx) = (x + dx, x + w - 1 - dx);
                 let (ty, by) = (y + dy, y + h - 1 - dy);
                 self.cover(lx, ty, color, amt);
@@ -507,7 +520,7 @@ impl<'a> Canvas<'a> {
                 self.cover(lx, by, color, amt);
                 self.cover(rx, by, color, amt);
             }
-        }
+        });
     }
 
     /// An outline `thickness` wide with rounded corners, `radius` being
@@ -588,6 +601,90 @@ impl<'a> Canvas<'a> {
                     }
                 }
                 continue;
+            }
+            // Fast path for the straight vertical sides between top/bottom corner bands:
+            // every pixel in `[x, x + thickness)` and `[x + w - thickness, x + w)` has
+            // exact coverage 1.0 (when `2 * thickness <= w` and `corner <= band`),
+            // avoiding per-pixel `rounded_outside` + `sqrt`.
+            if !full && 2 * thickness <= w {
+                let amt = amount.min(256);
+                let stride = self.width as usize;
+                let base = py as usize * stride;
+                for (from, to) in [(x, x + thickness), (x + w - thickness, x + w)] {
+                    let l = from.max(0) as usize;
+                    let r = to.min(self.width) as usize;
+                    if l < r {
+                        self.touch(py, py + 1);
+                        let slice = &mut self.pixels[base + l..base + r];
+                        if amt >= 256 {
+                            slice.fill(color);
+                        } else if color == 0 {
+                            scale_color_slice(slice, 256 - amt);
+                        } else {
+                            mix_const_slice(slice, color, amt);
+                        }
+                        if let Some(alpha) = self.alpha.as_deref_mut() {
+                            let aslice = &mut alpha[base + l..base + r];
+                            if amt >= 256 {
+                                aslice.fill(255);
+                            } else {
+                                for a in aslice {
+                                    *a = toward(*a, 255, amt);
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            // Fast path for top/bottom straight horizontal bars of `full` rows:
+            // between `x + band` and `x + w - band`, `across <= -0.5` so the SDF
+            // depends only on `in_from_edge`, constant across the whole middle span.
+            if full && corner >= t && spans[1].0 == 0 && w > 2 * band && in_from_edge < t + 0.5 {
+                let mid_l = (x + band).max(0);
+                let mid_r = (x + w - band).min(self.width);
+                if mid_l < mid_r {
+                    let outside = -in_from_edge;
+                    let outer_cov = (0.5 - outside).clamp(0.0, 1.0);
+                    let inner_cov = (0.5 - (outside + t)).clamp(0.0, 1.0);
+                    let amt = ((outer_cov - inner_cov) * f64::from(amount)) as u32;
+                    if amt > 0 {
+                        let stride = self.width as usize;
+                        let base = py as usize * stride;
+                        let l = mid_l as usize;
+                        let r = mid_r as usize;
+                        self.touch(py, py + 1);
+                        let slice = &mut self.pixels[base + l..base + r];
+                        if amt >= 256 {
+                            slice.fill(color);
+                        } else if color == 0 {
+                            scale_color_slice(slice, 256 - amt);
+                        } else {
+                            mix_const_slice(slice, color, amt);
+                        }
+                        if let Some(alpha) = self.alpha.as_deref_mut() {
+                            let aslice = &mut alpha[base + l..base + r];
+                            if amt >= 256 {
+                                aslice.fill(255);
+                            } else {
+                                for a in aslice {
+                                    *a = toward(*a, 255, amt);
+                                }
+                            }
+                        }
+                    }
+                    // Only compute corner SDFs for the left and right corner caps.
+                    for (from, to) in [(x, x + band), (x + w - band, x + w)] {
+                        for px in from.max(0)..to.min(self.width) {
+                            let outside = rounded_outside(px, py, x, y, w, h, radius, 0.0);
+                            let outer_cov = (0.5 - outside).clamp(0.0, 1.0);
+                            let inner_cov = (0.5 - (outside + t)).clamp(0.0, 1.0);
+                            let ring = outer_cov - inner_cov;
+                            self.cover(px, py, color, (ring * f64::from(amount)) as u32);
+                        }
+                    }
+                    continue;
+                }
             }
             for (from, to) in spans {
                 for px in from.max(0)..to.min(self.width) {
@@ -966,14 +1063,46 @@ impl<'a> Canvas<'a> {
                 let cov_at = (sy0 + r) * gw + sx0;
                 let dst_row = &mut self.pixels[dst_at..dst_at + span];
                 let cov_row = &coverage[cov_at..cov_at + span];
-                for (pixel, &cov) in dst_row.iter_mut().zip(cov_row) {
-                    if cov > 0 {
-                        let amount = u32::from(cov) + u32::from(cov >> 7);
-                        *pixel = mix(*pixel, color, amount);
-                    }
-                }
+                blend_glyph_row(dst_row, cov_row, color);
             }
         }
+    }
+}
+
+#[inline]
+fn blend_glyph_row(dst_row: &mut [u32], cov_row: &[u8], color: u32) {
+    let mut i = 0usize;
+    let n = dst_row.len();
+    // Skip runs of 8 transparent glyph pixels at a time (most glyph rows are sparse).
+    while i + 8 <= n {
+        let word = u64::from_ne_bytes([
+            cov_row[i], cov_row[i + 1], cov_row[i + 2], cov_row[i + 3],
+            cov_row[i + 4], cov_row[i + 5], cov_row[i + 6], cov_row[i + 7],
+        ]);
+        if word == 0 {
+            i += 8;
+            continue;
+        }
+        for k in 0..8 {
+            let cov = cov_row[i + k];
+            if cov == 255 {
+                dst_row[i + k] = color;
+            } else if cov > 0 {
+                let amount = u32::from(cov) + u32::from(cov >> 7);
+                dst_row[i + k] = mix(dst_row[i + k], color, amount);
+            }
+        }
+        i += 8;
+    }
+    while i < n {
+        let cov = cov_row[i];
+        if cov == 255 {
+            dst_row[i] = color;
+        } else if cov > 0 {
+            let amount = u32::from(cov) + u32::from(cov >> 7);
+            dst_row[i] = mix(dst_row[i], color, amount);
+        }
+        i += 1;
     }
 }
 
@@ -1287,35 +1416,16 @@ pub fn changed(now: &[u32], was: &mut [u32], width: usize, only: Option<&[bool]>
             let cur_right = span.map_or(0, |(_, r)| r + 1);
             // Only scan strictly left of `cur_left` to see if `first` extends leftward.
             let first = if cur_left > 0 {
-                let prefix_now = &row_now[..cur_left];
-                let prefix_was = &row_was[..cur_left];
-                let fc = prefix_now.chunks_exact(8).zip(prefix_was.chunks_exact(8)).position(|(a, b)| a != b);
-                match fc {
-                    Some(c) => c * 8 + prefix_now[c * 8..c * 8 + 8].iter().zip(&prefix_was[c * 8..c * 8 + 8]).position(|(a, b)| a != b).unwrap_or(0),
-                    None => {
-                        let tail = cur_left & !7;
-                        match prefix_now[tail..].iter().zip(&prefix_was[tail..]).position(|(a, b)| a != b) {
-                            Some(off) => tail + off,
-                            None => cur_left,
-                        }
-                    }
-                }
+                first_diff_u32(&row_now[..cur_left], &row_was[..cur_left]).unwrap_or(cur_left)
             } else {
                 0
             };
             // Only scan strictly right of `cur_right` to see if `last` extends rightward.
             let last = if cur_right < row_now.len() {
-                let suffix_now = &row_now[cur_right..];
-                let suffix_was = &row_was[cur_right..];
-                let tail_start = suffix_now.len() & !7;
-                if suffix_now[tail_start..] != suffix_was[tail_start..] {
-                    cur_right + tail_start + suffix_now[tail_start..].iter().zip(&suffix_was[tail_start..]).rposition(|(a, b)| a != b).unwrap_or(0)
-                } else if let Some(c) = suffix_now[..tail_start].chunks_exact(8).zip(suffix_was[..tail_start].chunks_exact(8)).rposition(|(a, b)| a != b) {
-                    cur_right + c * 8 + suffix_now[c * 8..c * 8 + 8].iter().zip(&suffix_was[c * 8..c * 8 + 8]).rposition(|(a, b)| a != b).unwrap_or(0)
-                } else if span.is_some() {
-                    cur_right - 1
-                } else {
-                    first
+                match last_diff_u32(&row_now[cur_right..], &row_was[cur_right..]) {
+                    Some(off) => cur_right + off,
+                    None if span.is_some() => cur_right - 1,
+                    None => first,
                 }
             } else {
                 row_now.len() - 1
@@ -1367,6 +1477,84 @@ pub fn changed(now: &[u32], was: &mut [u32], width: usize, only: Option<&[bool]>
     parts
 }
 
+#[inline]
+fn first_diff_u32(a: &[u32], b: &[u32]) -> Option<usize> {
+    let n = a.len().min(b.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && n >= 8 {
+            return unsafe { first_diff_u32_avx2(a, b, n) };
+        }
+    }
+    a[..n].iter().zip(&b[..n]).position(|(x, y)| x != y)
+}
+
+#[inline]
+fn last_diff_u32(a: &[u32], b: &[u32]) -> Option<usize> {
+    let n = a.len().min(b.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && n >= 8 {
+            return unsafe { last_diff_u32_avx2(a, b, n) };
+        }
+    }
+    a[..n].iter().zip(&b[..n]).rposition(|(x, y)| x != y)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn first_diff_u32_avx2(a: &[u32], b: &[u32], n: usize) -> Option<usize> {
+    use std::arch::x86_64::*;
+    let aptr = a.as_ptr();
+    let bptr = b.as_ptr();
+    let mut i = 0usize;
+    let end = n & !7;
+    while i < end {
+        let va = _mm256_loadu_si256(aptr.add(i).cast::<__m256i>());
+        let vb = _mm256_loadu_si256(bptr.add(i).cast::<__m256i>());
+        let eq = _mm256_movemask_epi8(_mm256_cmpeq_epi32(va, vb)) as u32;
+        if eq != u32::MAX {
+            let diff = !eq;
+            return Some(i + (diff.trailing_zeros() as usize >> 2));
+        }
+        i += 8;
+    }
+    while i < n {
+        if *aptr.add(i) != *bptr.add(i) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn last_diff_u32_avx2(a: &[u32], b: &[u32], n: usize) -> Option<usize> {
+    use std::arch::x86_64::*;
+    let aptr = a.as_ptr();
+    let bptr = b.as_ptr();
+    let mut i = n;
+    while i > (n & !7) {
+        i -= 1;
+        if *aptr.add(i) != *bptr.add(i) {
+            return Some(i);
+        }
+    }
+    while i >= 8 {
+        i -= 8;
+        let va = _mm256_loadu_si256(aptr.add(i).cast::<__m256i>());
+        let vb = _mm256_loadu_si256(bptr.add(i).cast::<__m256i>());
+        let eq = _mm256_movemask_epi8(_mm256_cmpeq_epi32(va, vb)) as u32;
+        if eq != u32::MAX {
+            let diff = !eq;
+            let hi_byte = 31 - diff.leading_zeros() as usize;
+            return Some(i + (hi_byte >> 2));
+        }
+    }
+    None
+}
+
 const FONT_PATHS: &[&str] = &[
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "/usr/share/fonts/TTF/DejaVuSans.ttf",
@@ -1401,6 +1589,9 @@ pub struct Text {
     medium: Option<fontdue::Font>,
     strong: bool,
     glyphs: HashMap<(char, u32, bool), (fontdue::Metrics, Vec<u8>)>,
+    /// Direct-indexed ASCII advance widths for the most recently queried `(px, strong)`
+    /// size, eliminating per-character HashMap lookups during text layout & clipping.
+    ascii_adv: Option<((u32, bool), [f32; 128])>,
 }
 
 impl Text {
@@ -1419,7 +1610,7 @@ impl Text {
         let icons = load(include_bytes!("../assets/solar.ttf"));
         // Only with the font carried along: another named has no such weight.
         let medium = std::env::var_os("JOG_FONT").is_none().then(|| load(include_bytes!("../assets/Geist-Medium.ttf"))).flatten();
-        Text { font, icons, medium, strong: false, others: Vec::new(), loading: None, sought: HashSet::new(), glyphs: HashMap::new() }
+        Text { font, icons, medium, strong: false, others: Vec::new(), loading: None, sought: HashSet::new(), glyphs: HashMap::new(), ascii_adv: None }
     }
 
     /// A line of text and the air around it: rows of menus and lists are
@@ -1450,6 +1641,7 @@ impl Text {
             self.others.extend(found);
             // What was drawn as boxes can now be drawn properly.
             self.glyphs.clear();
+            self.ascii_adv = None;
         }
         if let Some(at) = self.others.iter().position(has) {
             return at + 1;
@@ -1477,8 +1669,28 @@ impl Text {
         if which == ICONS { px as f32 * 1.15 } else { px as f32 }
     }
 
+    fn ascii_advances(&mut self, px: u32) -> Option<&[f32; 128]> {
+        let key = (px, self.strong);
+        if self.ascii_adv.as_ref().is_some_and(|(k, _)| *k == key) {
+            return self.ascii_adv.as_ref().map(|(_, a)| a);
+        }
+        let font = self.font(0)?;
+        let size = Self::size(0, px);
+        let mut table = [0.0f32; 128];
+        for b in 0u8..128 {
+            table[b as usize] = font.metrics(b as char, size).advance_width;
+        }
+        self.ascii_adv = Some((key, table));
+        self.ascii_adv.as_ref().map(|(_, a)| a)
+    }
+
     /// The advance width of a single character at `px`, for O(L) clipping.
     pub fn char_advance(&mut self, c: char, px: u32) -> f32 {
+        if c.is_ascii() && self.loading.is_none() {
+            if let Some(table) = self.ascii_advances(px) {
+                return table[c as usize];
+            }
+        }
         if self.loading.is_none() {
             if let Some((metrics, _)) = self.glyphs.get(&(c, px, self.strong)) {
                 return metrics.advance_width;
@@ -1489,6 +1701,15 @@ impl Text {
     }
 
     pub fn width(&mut self, text: &str, px: u32) -> i32 {
+        if text.is_ascii() && self.loading.is_none() {
+            if let Some(table) = self.ascii_advances(px) {
+                let mut width = 0.0f32;
+                for &b in text.as_bytes() {
+                    width += table[b as usize];
+                }
+                return width.ceil() as i32;
+            }
+        }
         let mut width = 0.0;
         let poll = self.loading.is_some();
         for c in text.chars() {

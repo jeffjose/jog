@@ -116,12 +116,18 @@ pub fn read_summary(path: &Path) -> Result<Summary, String> {
     }
     let head: &[u8] = if !heap.is_empty() { &heap } else { &stack[..read] };
 
-    let says = jog_codec::guess(head);
-    let mut format = says.map(|format| format!("{format:?}").to_uppercase());
+    let (mut format, size) = match fast_header_info(head) {
+        Some((fmt, sz)) => (Some(fmt.to_string()), Some(sz)),
+        None => {
+            let says = jog_codec::guess(head);
+            let fmt = says.map(|format| format!("{format:?}").to_uppercase());
+            let sz = jog_codec::size(head).or_else(|| jog_codec::size_of_file(path));
+            (fmt, sz)
+        }
+    };
     if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("jxl")) {
         format = Some("JPEG XL".into());
     }
-    let size = jog_codec::size(head).or_else(|| jog_codec::size_of_file(path));
 
     let ultra_hdr = if is_jpeg && crate::ultrahdr::is_ultra_hdr(head) {
         if head.len() as u64 == bytes {
@@ -151,6 +157,79 @@ pub fn read_summary(path: &Path) -> Result<Summary, String> {
         false
     };
     Ok(Summary { format, size, bytes, ultra_hdr })
+}
+
+/// Zero-allocation header format and dimension parser for the four dominant
+/// image formats (JPEG, PNG, WebP, GIF), avoiding `image::ImageReader` and
+/// decoder allocations during bulk `jog --info -r` scans.
+fn fast_header_info(head: &[u8]) -> Option<(&'static str, (u32, u32))> {
+    // PNG: 8-byte signature + IHDR chunk (width @ 16..20, height @ 20..24).
+    if head.len() >= 24 && &head[..8] == b"\x89PNG\r\n\x1a\n" && &head[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([head[16], head[17], head[18], head[19]]);
+        let h = u32::from_be_bytes([head[20], head[21], head[22], head[23]]);
+        return (w > 0 && h > 0).then_some(("PNG", (w, h)));
+    }
+    // JPEG: scan SOF markers directly without instantiating a JPEG decoder.
+    if head.len() >= 4 && head[0] == 0xFF && head[1] == 0xD8 && head[2] == 0xFF {
+        let mut at = 2usize;
+        while at + 4 <= head.len() && head[at] == 0xFF {
+            let marker = head[at + 1];
+            if marker == 0xFF {
+                at += 1;
+                continue;
+            }
+            if marker == 0xDA || marker == 0xD9 {
+                break;
+            }
+            if matches!(marker, 0xD0..=0xD8 | 0x01) {
+                at += 2;
+                continue;
+            }
+            let len = usize::from(u16::from_be_bytes([head[at + 2], head[at + 3]]));
+            if len < 2 {
+                break;
+            }
+            if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+                if at + 9 <= head.len() {
+                    let h = u32::from(u16::from_be_bytes([head[at + 5], head[at + 6]]));
+                    let w = u32::from(u16::from_be_bytes([head[at + 7], head[at + 8]]));
+                    return (w > 0 && h > 0).then_some(("JPEG", (w, h)));
+                }
+                return None;
+            }
+            at = at.checked_add(2)?.checked_add(len)?;
+        }
+        return None;
+    }
+    // WebP: RIFF....WEBP + VP8 / VP8L / VP8X.
+    if head.len() >= 30 && &head[..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+        match &head[12..16] {
+            b"VP8X" => {
+                let w = 1 + (u32::from(head[24]) | (u32::from(head[25]) << 8) | (u32::from(head[26]) << 16));
+                let h = 1 + (u32::from(head[27]) | (u32::from(head[28]) << 8) | (u32::from(head[29]) << 16));
+                return Some(("WEBP", (w, h)));
+            }
+            b"VP8 " if head[23] == 0x9D && head[24] == 0x01 && head[25] == 0x2A => {
+                let w = u32::from(u16::from_le_bytes([head[26], head[27]]) & 0x3FFF);
+                let h = u32::from(u16::from_le_bytes([head[28], head[29]]) & 0x3FFF);
+                return (w > 0 && h > 0).then_some(("WEBP", (w, h)));
+            }
+            b"VP8L" if head[20] == 0x2F => {
+                let bits = u32::from_le_bytes([head[21], head[22], head[23], head[24]]);
+                let w = (bits & 0x3FFF) + 1;
+                let h = ((bits >> 14) & 0x3FFF) + 1;
+                return Some(("WEBP", (w, h)));
+            }
+            _ => return None,
+        }
+    }
+    // GIF: GIF87a / GIF89a (width @ 6..8, height @ 8..10).
+    if head.len() >= 10 && (&head[..6] == b"GIF87a" || &head[..6] == b"GIF89a") {
+        let w = u32::from(u16::from_le_bytes([head[6], head[7]]));
+        let h = u32::from(u16::from_le_bytes([head[8], head[9]]));
+        return (w > 0 && h > 0).then_some(("GIF", (w, h)));
+    }
+    None
 }
 
 /// Returns true if JPEG header segments already reached SOS (0xFFDA) or EOI
@@ -301,5 +380,36 @@ mod tests {
         assert!(found.contains(&("xmp:Rating".to_string(), "5".to_string())));
         assert!(found.contains(&("hdrgm:Version".to_string(), "1.0".to_string())));
         assert!(found.contains(&("tiff:Make".to_string(), "Google".to_string())));
+    }
+
+    #[test]
+    fn fast_header_info_matches_codec_size() {
+        // PNG (320x240)
+        let img = image::RgbImage::new(320, 240);
+        let png = jog_codec::write_png_fast(&img).unwrap();
+        assert_eq!(fast_header_info(&png), Some(("PNG", (320, 240))));
+        assert_eq!(jog_codec::size(&png), Some((320, 240)));
+
+        // Minimal JPEG with SOF0 (640x480)
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x0B, 0x08];
+        jpg.extend_from_slice(&480u16.to_be_bytes());
+        jpg.extend_from_slice(&640u16.to_be_bytes());
+        jpg.extend_from_slice(&[1, 1, 0x11, 0, 0xFF, 0xDA]);
+        assert_eq!(fast_header_info(&jpg), Some(("JPEG", (640, 480))));
+        assert!(jpeg_past_headers(&jpg));
+
+        // GIF89a (123x456)
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&123u16.to_le_bytes());
+        gif.extend_from_slice(&456u16.to_le_bytes());
+        assert_eq!(fast_header_info(&gif), Some(("GIF", (123, 456))));
+
+        // WebP VP8X (1920x1080 -> stored as w-1, h-1 in 24-bit LE)
+        let mut webp = b"RIFF\x20\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        let w1 = 1919u32.to_le_bytes();
+        let h1 = 1079u32.to_le_bytes();
+        webp.extend_from_slice(&w1[..3]);
+        webp.extend_from_slice(&h1[..3]);
+        assert_eq!(fast_header_info(&webp), Some(("WEBP", (1920, 1080))));
     }
 }

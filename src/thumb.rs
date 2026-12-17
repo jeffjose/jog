@@ -23,6 +23,9 @@ pub fn parse_size(text: &str) -> Option<(u32, u32)> {
 /// The thumbnail of `path` fitting `size`, as PNG bytes.
 pub fn make(path: &Path, size: (u32, u32)) -> Result<Vec<u8>, String> {
     let rgb = decode::read_thumbnail_rgb(path, size, 0x000000).map_err(|e| e.to_string())?;
+    if let Some(png) = crate::pngfast::encode_rgb_fast(&rgb) {
+        return Ok(png);
+    }
     jog_codec::write_png_fast(&rgb).map_err(|e| e.to_string())
 }
 

@@ -180,7 +180,7 @@ pub fn draw_crop(dst: &mut [u32], win_w: usize, pixels: &[u32], size: (u32, u32)
 }
 
 fn fill_all(dst: &mut [u32], background: u32) {
-    dst.par_chunks_mut(1 << 16).for_each(|part| part.fill(background));
+    dst.par_chunks_mut(1 << 15).for_each(|part| part.fill(background));
 }
 
 /// Clears what is to the left and right of `span` in a row.

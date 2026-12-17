@@ -88,44 +88,55 @@ impl Measured {
             // Fast branchless histogram-only path.
             for row in (0..h).step_by(step) {
                 let line = &pixels[(y + row) * stride + x..][..w];
-                for column in (0..w).step_by(step) {
-                    let pixel = line[column];
-                    red_levels[(pixel >> 16 & 0xFF) as usize] += 1;
-                    green_levels[(pixel >> 8 & 0xFF) as usize] += 1;
-                    blue_levels[(pixel & 0xFF) as usize] += 1;
+                let mut col = 0usize;
+                while col < w {
+                    // SAFETY: `col < w == line.len()`, masked bytes are in `0..256`.
+                    let pixel = unsafe { *line.get_unchecked(col) };
+                    unsafe {
+                        *red_levels.get_unchecked_mut((pixel >> 16 & 0xFF) as usize) += 1;
+                        *green_levels.get_unchecked_mut((pixel >> 8 & 0xFF) as usize) += 1;
+                        *blue_levels.get_unchecked_mut((pixel & 0xFF) as usize) += 1;
+                    }
+                    col += step;
                 }
                 self.samples += row_samples;
             }
             return;
         }
+        let cols = &self.columns;
         for row in (0..h).step_by(step) {
             let line = &pixels[(y + row) * stride + x..][..w];
-            for column in (0..w).step_by(step) {
-                let pixel = line[column];
-                let (r, g, b) = ((pixel >> 16 & 0xFF) as usize, (pixel >> 8 & 0xFF) as usize, (pixel & 0xFF) as usize);
-                red_levels[r] += 1;
-                green_levels[g] += 1;
-                blue_levels[b] += 1;
-                let (wave_at, panel_at) = self.columns[column];
-                if wave_on {
-                    let light = (54 * r + 183 * g + 19 * b) >> 8;
-                    self.wave[light * WAVE + wave_at as usize] += 1;
+            let mut col = 0usize;
+            while col < w {
+                // SAFETY: `col < w == line.len() == cols.len()`, channel values in `0..256`,
+                // `wave_at < WAVE`, `panel_at < PANEL`, `across/down < SIDE`.
+                unsafe {
+                    let pixel = *line.get_unchecked(col);
+                    let (r, g, b) = ((pixel >> 16 & 0xFF) as usize, (pixel >> 8 & 0xFF) as usize, (pixel & 0xFF) as usize);
+                    *red_levels.get_unchecked_mut(r) += 1;
+                    *green_levels.get_unchecked_mut(g) += 1;
+                    *blue_levels.get_unchecked_mut(b) += 1;
+                    let (wave_at, panel_at) = *cols.get_unchecked(col);
+                    if wave_on {
+                        let light = (54 * r + 183 * g + 19 * b) >> 8;
+                        *self.wave.get_unchecked_mut(light * WAVE + wave_at as usize) += 1;
+                    }
+                    if parade_on {
+                        let at = panel_at as usize;
+                        *self.parade.get_unchecked_mut(r * 3 * PANEL + at) += 1;
+                        *self.parade.get_unchecked_mut(g * 3 * PANEL + PANEL + at) += 1;
+                        *self.parade.get_unchecked_mut(b * 3 * PANEL + 2 * PANEL + at) += 1;
+                    }
+                    if vector_on {
+                        let (ri, gi, bi) = (r as i32, g as i32, b as i32);
+                        let blue = (-29 * ri - 99 * gi + 128 * bi) >> 8;
+                        let red = (128 * ri - 116 * gi - 12 * bi) >> 8;
+                        let across = ((blue + 128).clamp(0, 255) as usize) >> 1;
+                        let down = ((128 - red).clamp(0, 255) as usize) >> 1;
+                        *self.vector.get_unchecked_mut(down * SIDE + across) += 1;
+                    }
                 }
-                if parade_on {
-                    let at = panel_at as usize;
-                    self.parade[r * 3 * PANEL + at] += 1;
-                    self.parade[g * 3 * PANEL + PANEL + at] += 1;
-                    self.parade[b * 3 * PANEL + 2 * PANEL + at] += 1;
-                }
-                if vector_on {
-                    let (r, g, b) = (r as i32, g as i32, b as i32);
-                    let blue = (-29 * r - 99 * g + 128 * b) >> 8;
-                    let red = (128 * r - 116 * g - 12 * b) >> 8;
-                    // SIDE == 128, so (v * 128 / 256) == (v >> 1), clamped in 0..127.
-                    let across = ((blue + 128).clamp(0, 255) as usize) >> 1;
-                    let down = ((128 - red).clamp(0, 255) as usize) >> 1;
-                    self.vector[down * SIDE + across] += 1;
-                }
+                col += step;
             }
             self.samples += row_samples;
         }
